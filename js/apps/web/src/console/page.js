@@ -408,7 +408,7 @@ ${dp&&d?`<section><h2>Display</h2><div class="duo">${pick('Shows','',[[0,'One pa
 <section><details><summary>Pins</summary><dl class="num">${pinmap().map(([p,u])=>`<dt>GPIO ${p}</dt><dd class="${u==='Free'?'dim':''}">${esc(u)}</dd>`).join('')}</dl></details></section>`;},
 system:()=>`<section><h2>Device</h2><label class="fld"><span>Name</span><input type="text" maxlength="31" value="${esc(S().name)}" data-p="name"></label>${fld('Loudest volume allowed','ceil',-60,0,'dB',1)}${opts.links?.length?`<div class="row foot">${opts.links.map(([t],i)=>btn('ext',i,esc(t))).join('')}</div>`:''}</section>
 <section><h2>Status</h2><dl class="num"><dt>Firmware</dt><dd>${esc(dev.info.audio)}</dd><dt>Connection</dt><dd>${esc(dev.info.link)}</dd><dt>Serial number</dt><dd>${esc(dev.info.serial)}</dd></dl>${[0,1].map(i=>`<div class="cpu num"><span>Processor core ${i+1}</span><b data-l="${i}"></b><i class="mt"><i></i></i></div>`).join('')}</section>
-<section class="wide"><h2>Backup</h2><p class="dim">Keep this text somewhere safe. To restore, paste it back and press Restore.${dev.live?' It holds the sound settings and limiters in use now, not the presets.':''}</p><textarea id="bak" aria-label="Settings as text" spellcheck="false">${esc(JSON.stringify(backup()))}</textarea><div class="row foot">${ib('cpy','','copy','Copy')}${ib('rest','','load','Restore')}${dev.live?'':btn('reset','','Reset demo','class="sp"')}</div></section>`
+<section class="wide"><h2>Backup</h2><p class="dim">One file with everything: all presets, the controls and the device settings.${dev.live?' DSPi can only hand over a preset by loading it, so the sound is muted for a few seconds meanwhile.':''}</p><div class="row foot">${ib('bkup','','save','Save a backup','class="go"')}${ib('bkopen','','load','Restore from a file')}${dev.live?'':btn('reset','','Reset demo','class="sp"')}</div><input type="file" id="bkfile" accept=".json,application/json,text/plain" hidden><details class="foot"><summary>As text</summary><textarea id="bak" aria-label="Backup as text" placeholder="Paste a backup here to restore it. After you save one, its text is here too." spellcheck="false">${esc(bktext)}</textarea><div class="row foot">${ib('cpy','','copy','Copy')}${ib('rest','','load','Restore')}</div></details></section>`
 };
 /* The chosen filter's settings. */
 function editor(){
@@ -424,7 +424,6 @@ function effect(k){const e=FX[k],f=S().s.fx[k],p='s.fx.'+k+'.';
   const one=q=>{const id=k+'.'+q[0],l=q[1],o=q[2]==='s'?q[3].map((t,i)=>[i,t]):[[0,'Nothing'],...S().s.c.slice(2).map((c,i)=>[i+1,c.name])];
     return `<div>${q[2]==='n'?fld(l,p+q[0],q[3],q[4],q[6],q[5],q[6]==='Hz'):q[2]==='b'?sw(l,p+q[0]):q[2]==='s'&&o.length<5?`<div class="fld"><span>${l}</span>${seg(l,p+q[0],o)}</div>`:pick(l,p+q[0],o,'n')}${HINT[id]?`<p class="dim">${HINT[id]}</p>`:''}</div>`;};
   return `<section class="fxd ${f.on?'':'idle'}">${ib('fx','','back','All effects','class="back"')}<div class="row"><span class="tile${f.on?' lit':' out'}">${fxIcon(k)}</span><div class="ttl"><h2>${e.n}</h2><p class="dim">${e.d}</p></div><span class="sp">${sw(e.n+' on',p+'on','On')}</span></div>${e.w?`<p class="warn">${ICON.warn}<span>${e.w}</span></p>`:''}${k==='loud'||k==='cross'?`<svg class="plot fxg" data-g="${k}" role="img" aria-label="${e.n} curve"></svg>`:''}<div class="ps">${e.p.filter(q=>typeof q.at(-1)!=='function'||q.at(-1)(f)).map(one).join('')}</div>${e.m?`<h3>Applies to</h3><div class="picks">${f.m.map((v,i)=>btn('tog',`${p}m.${i}`,e.m==='p'?`Outputs ${2*i+1} and ${2*i+2}`:esc(C(2+i).name),`aria-pressed="${v}"`)).join('')}</div>`:''}<div class="row foot">${ib('fxdef',k,'reset','Back to defaults')}</div></section>`;}
-const backup=()=>dev.live?{...state0(),name:S().name,s:S().s,lim:S().lim,presets:Array(10).fill(null)}:S();
 const LAY={two:['2-way',c=>{set2(c,1,'Woofer',X(),X('lr',4,2200));set2(c,2,'Tweeter',X('lr',4,2200),X());off2(c,3);off2(c,4);},[[3.5,8]]],
  twosub:['2-way + sub',c=>{set2(c,1,'Woofer',X('lr',4,80),X('lr',4,2200));set2(c,2,'Tweeter',X('lr',4,2200),X());set2(c,3,'Sub',X(),X('lr',4,80),1);off2(c,4);},[[3.5,8],true]],
  three:['3-way',c=>{set2(c,1,'Woofer',X(),X('lr',4,350));set2(c,2,'Midrange',X('lr',4,350),X('lr',4,3000));set2(c,3,'Tweeter',X('lr',4,3000),X());off2(c,4);},[[3.5,5.5,8]]],
@@ -608,13 +607,38 @@ const DO={
   runm:i=>dev.live?job(dev.runMacro(+i),`${S().macros[i].name} started`):run(+i),addm:()=>mac(S().macros.findIndex(m=>!m.name)),editm:i=>mac(+i),
   addir:()=>learn(),editir:i=>{const c=S().ir.find(c=>c.slot===+i);form(clone(c),'ir',`Remote button, ${esc(c.name)}`,d=>change(()=>dev.saveRemote(d),'Saved'),()=>change(()=>dev.removeRemote(+i),'Removed'));},delir:i=>change(()=>dev.removeRemote(+i),'Removed'),
   pgup:i=>{const l=[...S().pages];[l[i-1],l[i]]=[l[i],l[i-1]];setPages(l);},pgdel:i=>setPages(S().pages.filter((_,j)=>j!=i)),
-  cpy:()=>{navigator.clipboard.writeText($('bak').value).then(()=>toast('Copied'),()=>{$('bak').select();toast('Select the text and copy it');});},
-  rest:()=>{let o;try{o=check(migrate(JSON.parse($('bak').value)));}catch{return toast('That text is not a settings backup');}act(()=>dev.replace(o),'Settings restored');},
+  cpy:()=>{const t=$('bak');t.select();
+    // A page served by the board itself is not https, where browsers leave out the clipboard.
+    if(navigator.clipboard)navigator.clipboard.writeText(t.value).then(()=>toast('Copied'),()=>toast('Select the text and copy it'));else toast(document.execCommand('copy')?'Copied':'Select the text and copy it');},
+  bkup:()=>saveBackup().catch(e=>{shut();toast(e.message);}),bkopen:()=>$('bkfile').click(),rest:()=>restore($('bak').value),
   reset:()=>act(()=>dev.replace(state0()),'Demo settings are back')
 };
+/* ---------- 9b. Backup ---------- */
+let bktext='';
+/* A dialog that stays until the work is done. */
+function busy(head){const d=$('dlg');d.innerHTML=`<form method="dialog" class="wait"><h2>${head}</h2><p id="bkstep" role="status"></p><p class="dim">Keep this page open.</p></form>`;d.oncancel=e=>e.preventDefault();d.querySelector('form').onsubmit=e=>e.preventDefault();if(!d.open)d.showModal();return t=>{if($('bkstep'))$('bkstep').textContent=t+'\u2026';};}
+function shut(){const d=$('dlg');d.oncancel=null;if(d.open)d.close();}
+async function saveBackup(quiet){
+  const {backup,notes}=dev.live?await dev.makeBackup(busy('Saving a backup')):{backup:S(),notes:[]};
+  bktext=JSON.stringify(backup);const a=document.createElement('a'),u=URL.createObjectURL(new Blob([bktext],{type:'application/json'})),now=new Date(),two=n=>String(n).padStart(2,'0');
+  a.href=u;a.download=`dspi-${S().name.replace(/[^\p{L}\p{N}]+/gu,'-').replace(/^-|-$/g,'').toLowerCase()||'backup'}-${now.getFullYear()}-${two(now.getMonth()+1)}-${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}.json`;host.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);
+  if(quiet)return notes;shut();draw();if(notes.length)told('Backup saved, with notes',notes);else toast('Backup saved');}
+function told(head,notes){ask(`<h2>${head}</h2><ul class="list">${notes.map(n=>`<li>${esc(n)}.</li>`).join('')}</ul>`,'OK',()=>{});}
+function restore(txt){
+  let o=null;try{o=dev.live?dev.readBackup(txt):null;}catch(e){return toast(e.message);}
+  if(!o){let old;try{const j=JSON.parse(txt);if(j.kind==='dspi-backup')return toast('That backup is from a real DSPi. The demo can\u2019t use it.');old=check(migrate(j));}catch{return toast('That is not a DSPi backup');}
+    return act(()=>dev.replace(old),dev.live?'Sound settings and limiters restored':'Backup restored');}
+  const same=o.serial===dev.info.serial,l=o.slots.map((p,i)=>p&&`${i+1} ${p.name}`).filter(Boolean),part=(k,t,x,on)=>`<label class="chk"><input type="checkbox" name="${k}" ${on?'checked':''}><span>${t}<small>${x}</small></span></label>`;
+  ask(`<h2>Restore this backup?</h2><p>${esc(o.name)}, ${new Date(o.made).toLocaleString()}</p>${same?'':`<p class="warn">${ICON.warn}<span>It was made on another DSPi. Its pins and controls may not fit this one, so they are left out unless you tick them.</span></p>`}
+<div class="bkw">${part('presets','Presets',l.length?`Replaces ${esc(l.join(', '))}. Other slots stay.`:'It has none, only the sound that was playing.',true)}${part('controls','Controls','Replaces all buttons, knobs, lights, macros and remote buttons.',same)}${part('device','Device settings','Name, pins, inputs, output types and limiters. The volume stays as it is now.',same)}</div>
+<div class="bkw">${part('first','Save a backup of what is there now first','So you can go back.',true)}</div>`,'Restore',async f=>{
+    const what=Object.fromEntries(['presets','controls','device'].map(k=>[k,f.has(k)]));if(!Object.values(what).some(Boolean))return toast('Nothing was ticked');
+    try{if(f.has('first'))await saveBackup(true);const notes=await dev.restoreBackup(o,what,busy('Restoring'));catalog();shut();draw();if(notes.length)told('Restored, except',notes);else toast('Backup restored');}
+    catch(e){shut();told('The restore stopped',[e.message.replace(/\.$/,''),'Check the presets and the volume. The sound may still be muted']);}});
+}
 function ask(html,ok,fn,extra=''){
   const d=$('dlg');d.innerHTML=`<form method="dialog">${html}<div class="row"><button type="button" id="dno">Cancel</button>${extra}<button class="go sp" id="dok">${ok}</button></div></form>`;
-  $('dno').onclick=()=>d.close();d.querySelector('form').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target);d.close();fn(f);};d.showModal();
+  $('dno').onclick=()=>d.close();d.querySelector('form').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target);d.close();fn(f);};d.oncancel=null;d.showModal();
 }
 /* One editor for a wired part, a macro step and a remote button. */
 function form(d,mode,head,ok,del,PINS={}){
@@ -719,6 +743,8 @@ on('focusout',()=>{if(held)setTimeout(()=>{if(held&&!pend&&!typing()){held=false
 on('keydown',e=>{if(e.key==='Enter'&&e.target.type==='number')e.target.blur();});
 addEventListener('keydown',e=>{if($('dlg').open)return;if(e.key==='Escape'&&more){more=false;draw();}if((e.ctrlKey||e.metaKey)&&e.key==='z'&&!e.shiftKey&&!typing()){e.preventDefault();DO.undo();}},sig);
 on('change',e=>{const t=e.target;if(t.closest('dialog'))return;
+  if(t.id==='bkfile'){const f=t.files[0];t.value='';if(f)f.text().then(restore,()=>toast('That file can\u2019t be read'));return;}
+  if(t.id==='bak'){bktext=t.value;return;}
   if(t.id==='pgadd'){if(t.value)setPages([...S().pages,{n:+t.value}]);return;}
   if('rta' in t.dataset){rta=t.checked;seen='';try{localStorage.setItem('dspi-analyzer',rta?'1':'0');}catch{/* As above. */}watch();return;}
   if('many' in t.dataset){tst.many=t.checked;fixOuts();if(dev.test.on)runTest();draw();return;}

@@ -11,6 +11,7 @@
 import { LinkStatus, decodeNotifyPacket, decodePlatform, decodeStatusFrame, commandAddress, isRetryableStatus, statusFrameLength } from "@dspi/link";
 import { describeProblem } from "../problems.js";
 import { PART_NO, decodeCaps, decodeDisplay, decodeMacro, decodeNoun, decodePage, decodePart, decodePins, decodeRemote, encodeDisplay, encodeMacroHead, encodePage, encodePart, encodeRemote, encodeStep, whyNot } from "./controls.js";
+import { makeBackup, readBackup, restoreBackup } from "./backup.js";
 import { CATALOG, rec0 } from "./page.js";
 import { FIELDS, WIRE_BYTES, WIRE_VERSION, copy, decode, encode, patch, payload, same, sideEffects, utf8 } from "./wire.js";
 
@@ -220,7 +221,7 @@ export class LiveDevice {
 
   /* ---------- Changes from elsewhere ---------- */
   onNotify(frame) {
-    if (!this.known) return;
+    if (!this.known || this.busy) return; // While a backup runs, everything is read again at its end.
     const p = decodeNotifyPacket(frame.packet);
     if (!p) return;
     if (p.kind === "bulk_invalidated") return void this.reload();
@@ -704,6 +705,18 @@ export class LiveDevice {
       this.heard = null;
     }
     return result?.[0] === 2 ? { proto: result[1], code: new DataView(result.buffer, result.byteOffset).getUint32(4, true) } : null;
+  }
+
+  /* ---------- Backup ---------- */
+  /** Everything this DSPi stores, as {backup, notes}. */
+  makeBackup(step) {
+    return makeBackup(this, step);
+  }
+  readBackup(txt) {
+    return readBackup(txt);
+  }
+  restoreBackup(o, what, step) {
+    return restoreBackup(this, o, what, step);
   }
 
   /* ---------- Undo ---------- */
