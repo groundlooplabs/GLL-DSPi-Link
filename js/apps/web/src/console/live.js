@@ -14,12 +14,14 @@ import { PART_NO, decodeCaps, decodeDisplay, decodeMacro, decodeNoun, decodePage
 import { CATALOG, rec0 } from "./page.js";
 import { FIELDS, WIRE_BYTES, WIRE_VERSION, copy, decode, encode, patch, payload, same, sideEffects, utf8 } from "./wire.js";
 
-const ID = { platform: 0x0120, name: 0x0124, params: 0x0240, save: 0x0210, load: 0x0211, presetName: 0x0213, directory: 0x0215, saveState: 0x0221, sources: 0x0313, sourceName: 0x0312, levels: 0x0910 };
+const ID = { platform: 0x0120, name: 0x0124, params: 0x0240, save: 0x0210, load: 0x0211, presetName: 0x0213, directory: 0x0215, saveState: 0x0221, sources: 0x0313, sourceName: 0x0312, spdifPin: 0x0322, spdifOn: 0x0327, i2sPin: 0x0330, i2sRate: 0x0332, i2sOn: 0x0334, levels: 0x0910 };
 /* Control surfaces. */
 const CS = { caps: 0x0a10, noun: 0x0a11, status: 0x0a12, name: 0x0a21, pins: 0x0a22, part: 0x0a23, learned: 0x0a31, learn: 0x0a32, unlearn: 0x0a33, remote: 0x0a34, macroHead: 0x0a51, macro: 0x0a53, macroStep: 0x0a54, fire: 0x0a58, trigger: 0x0a5a, auxOn: 0x0a60, auxLevel: 0x0a61, auxAll: 0x0a62, display: 0x0a70, page: 0x0a74 };
 const PENDING = 0x16, SLOTS = 16, PAGES = 16, MACROS = 8;
 const EVT = { presetLoaded: 0x04, sourceName: 0x0f, deviceName: 0x10, sources: 0x16, saveState: 0x18, learned: 0x0a, aux: 0x0c, pins: 0x11 };
 const SOURCE_NAMES = ["USB", "S/PDIF", "I2S", "ADAT", "S/PDIF 2", "S/PDIF 3", "S/PDIF 4", "Bluetooth", "AirPlay", "VBAN"];
+/* The switch of each input that has one, and the command for its pin. */
+const SWITCH = { 1: [ID.spdifOn, ID.spdifPin], 2: [ID.i2sOn, ID.i2sPin] };
 const PRESETS = 10, METER_SLOT = 0, METER_HZ = 15;
 /* How long after our last command our own echoes are trusted to be the final word. */
 const SETTLE_MS = 300, RETRY_MS = 12, MAX_TRIES = 40;
@@ -49,6 +51,7 @@ export class LiveDevice {
   state = null;
   dirty = false;
   load = [0, 0];
+  wiring = { pins: {}, rate: 0 };
 
   /**
    * @param client A ready LinkClient.
@@ -129,13 +132,19 @@ export class LiveDevice {
     }
     const s = await this.read(ID.sources, 4);
     if (s) {
-      const can = s[2] | (s[3] << 8), list = [];
+      // What this board has, and of that what is switched on. I2S is off on a new board.
+      const has = s[0] | (s[1] << 8), can = s[2] | (s[3] << 8), list = [];
       for (let i = 0; i < SOURCE_NAMES.length; i++) {
-        if (!((can >> i) & 1) && i !== this.state.source) continue;
-        const n = await this.read(ID.sourceName, 32, i);
-        list.push([i, (n && text(n)) || SOURCE_NAMES[i]]);
+        const on = (can >> i) & 1 || i === this.state.source;
+        if (!on && !(SWITCH[i] && (has >> i) & 1)) continue;
+        const n = await this.read(ID.sourceName, 32, i), name = (n && text(n)) || SOURCE_NAMES[i];
+        list.push(on ? [i, name] : [i, name, 1]);
+        const pin = SWITCH[i] && (await this.read(SWITCH[i][1], 1));
+        if (pin) this.wiring.pins[i] = pin[0];
       }
       this.state.sources = list;
+      const rate = await this.read(ID.i2sRate, 4);
+      if (rate) this.wiring.rate = new DataView(rate.buffer, rate.byteOffset).getUint32(0, true);
     }
     const f = await this.read(ID.saveState, 16);
     if (f) this.dirty = (f[0] & 1) !== 0;
@@ -338,13 +347,18 @@ export class LiveDevice {
     await this.act(ID.name, 0, utf8(name, 31));
   }
   async act(id, address, bytes) {
+    const status = await this.tell(id, address, bytes);
+    if (status !== LinkStatus.OK) throw say(refusal(status));
+  }
+  /* Sends one command and returns DSPi's answer. */
+  async tell(id, address, bytes) {
     let r;
     for (let n = 0; n < MAX_TRIES; n++) {
       r = await this.client.set(this.handle, id, bytes, address);
       if (!isRetryableStatus(r.status)) break;
       await wait(RETRY_MS * 4);
     }
-    if (r.status !== LinkStatus.OK) throw say(refusal(r.status));
+    return r.status;
   }
 
   async presetSave(slot, name) {
@@ -361,6 +375,23 @@ export class LiveDevice {
   async presetLoad(slot) {
     await this.sent();
     await this.act(ID.load, slot);
+  }
+
+  /** Switches an input on or off. On, it takes its pin; DSPi saves this by itself. */
+  async sourceOn(n, on) {
+    await this.sent();
+    const r = await this.tell(SWITCH[n][0], 0, Uint8Array.of(on ? 1 : 0));
+    if (r === LinkStatus.VC_ERR_PIN_IN_USE) throw say(`GPIO ${this.wiring.pins[n]} is in use for something else, so this input can't be turned on.`);
+    if (r === LinkStatus.VC_ERR_STATE) throw say("This input is playing. Choose another source first.");
+    if (r !== LinkStatus.OK) throw say(refusal(r));
+    await this.readLists();
+  }
+  /** The rate DSPi runs the I2S input at when it makes the clocks, in Hz. */
+  async i2sRate(hz) {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, hz, true);
+    await this.act(ID.i2sRate, 0, b);
+    this.wiring.rate = hz;
   }
 
   /* ---------- Control surfaces ---------- */

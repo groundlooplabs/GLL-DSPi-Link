@@ -11,6 +11,7 @@ import { el } from "../dom.js";
 import { describeProblem } from "../problems.js";
 import hubCss from "../style.css?inline";
 import consoleCss from "./console.css?inline";
+import { fontCss } from "./fonts.js";
 import { LiveDevice } from "./live.js";
 import { mountConsole } from "./page.js";
 
@@ -69,7 +70,7 @@ export function createDevicePage(
     .start()
     .then(() => {
       if (disposed) return;
-      sheet.textContent = consoleCss;
+      sheet.textContent = fontCss + consoleCss;
       app.hidden = true;
       page = mountConsole(document.body, live, {
         links: options.links,
