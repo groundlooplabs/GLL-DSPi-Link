@@ -620,7 +620,10 @@ function busy(head){const d=$('dlg');d.innerHTML=`<form method="dialog" class="w
 function shut(){const d=$('dlg');d.oncancel=null;if(d.open)d.close();}
 async function saveBackup(quiet){
   const {backup,notes}=dev.live?await dev.makeBackup(busy('Saving a backup')):{backup:S(),notes:[]};
-  bktext=JSON.stringify(backup);const a=document.createElement('a'),u=URL.createObjectURL(new Blob([bktext],{type:'application/json'})),now=new Date(),two=n=>String(n).padStart(2,'0');
+  bktext=JSON.stringify(backup);
+  // Where the demo is shown, pages may not save files.
+  if(!dev.live){draw();$('bak').closest('details').open=true;$('bak').scrollIntoView({block:'center'});return toast('Here is the backup as text');}
+  const a=document.createElement('a'),u=URL.createObjectURL(new Blob([bktext],{type:'application/json'})),now=new Date(),two=n=>String(n).padStart(2,'0');
   a.href=u;a.download=`dspi-${S().name.replace(/[^\p{L}\p{N}]+/gu,'-').replace(/^-|-$/g,'').toLowerCase()||'backup'}-${now.getFullYear()}-${two(now.getMonth()+1)}-${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}.json`;host.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);
   if(quiet)return notes;shut();draw();if(notes.length)told('Backup saved, with notes',notes);else toast('Backup saved');}
 function told(head,notes){ask(`<h2>${head}</h2><ul class="list">${notes.map(n=>`<li>${esc(n)}.</li>`).join('')}</ul>`,'OK',()=>{});}
