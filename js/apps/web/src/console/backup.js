@@ -15,9 +15,9 @@ import { LinkStatus, isRetryableStatus } from "@dspi/link";
 import { WIRE_BYTES, WIRE_VERSION } from "./wire.js";
 
 const KIND = "dspi-backup", FORMAT = 1, SLOTS = 10;
-const ID = { params: 0x0240, save: 0x0210, load: 0x0211, presetName: 0x0213, active: 0x0214, directory: 0x0215, recall: 0x0218, saveState: 0x0221, mute: 0x0561, volume: 0x0560, limit: 0x0550, input: 0x0310 };
+const ID = { params: 0x0240, presetName: 0x0213, directory: 0x0215, recall: 0x0218, saveState: 0x0221, mute: 0x0561, volume: 0x0560, limit: 0x0550, input: 0x0310 };
 /* Places in the block: header flags, end of the sound, what a preset recalls, volumes, mute. */
-const AT = { flags: 12, device: 5472, recall: 5472, wiring: 5476, input: 5520, limit: 5524, vol: 5540, mute: 5544, lg: 5556, lgEnd: 5572 };
+const AT = { flags: 12, device: 5472, recall: 5472, wiring: 5476, input: 5520, limit: 5524, vol: 5540, mute: 5544, lg: 5556, lgEnd: 5572, dacOn: 5572, dacPin: 5574 };
 const OWN_WIRING = 8;
 /* Device settings outside the block: command, address, length, and whether it is a name. */
 const EXTRA = [[0x0124, 0, 32, true], ...[0, 1, 2, 3, 4, 5, 6].map((n) => [0x0312, n, 32, true]), [0x0216, 0, 2], [0x0220, 0, 2], [0x0551, 0, 5], [0x0420, 0, 1], [0x0125, 0, 1]];
@@ -47,11 +47,11 @@ const eq = (a, b, from = 0, to = a.length) => {
 const none = (b) => b.every((x) => x === 0);
 
 /* Sends a command that may safely be sent twice, for as long as the DSPi is busy with the one before. */
-async function put(dev, id, address, bytes = new Uint8Array(0)) {
+async function put(dev, id, address, bytes = new Uint8Array(0), once = false) {
   for (let n = 0; ; n++) {
     const { status } = await dev.client.set(dev.handle, id, bytes, address);
     if (status === LinkStatus.OK) return;
-    if (n > 150 || !(isRetryableStatus(status) || (status === LinkStatus.TIMEOUT && n < 5))) {
+    if (n > 150 || !(isRetryableStatus(status) || (status === LinkStatus.TIMEOUT && !once && n < 15))) {
       throw Object.assign(say(status === LinkStatus.DENIED ? "This browser isn't allowed to change this DSPi." : status === LinkStatus.LOCKED ? "Another app is changing this DSPi. Try again in a moment." : `The DSPi refused a step (0x${status.toString(16)}).`), { status });
     }
     await wait(50);
@@ -70,13 +70,23 @@ async function block(dev) {
   }
   throw say("The DSPi didn't send its settings.");
 }
-async function settled(dev, slot) {
-  for (let n = 0; n < 150; n++) {
-    const a = await dev.read(ID.active, 1), f = await dev.read(ID.saveState, 16);
-    if (a?.[0] === slot && f && !(f[0] & 1)) return f[2];
+/* Writes a block. While DSPi applies one it answers nothing, so a missing answer is settled by reading back. */
+async function putBlock(dev, b) {
+  for (let n = 0; ; n++) {
+    try {
+      await put(dev, ID.params, 0, b, true);
+      break;
+    } catch (e) {
+      if (e.status !== LinkStatus.TIMEOUT || n > 3) throw e;
+      if (eq(await block(dev), b, 16, AT.device)) break;
+    }
+  }
+  // Applied once the sound counts as changed. A save sent now is certain to hold it.
+  for (let n = 0; n < 40; n++) {
+    const f = await dev.read(ID.saveState, 16);
+    if (f && f[0] & 1) return;
     await wait(40);
   }
-  throw say(`Preset ${slot + 1} didn't finish in time.`);
 }
 /* Runs a job with the sound muted and the page not reacting to every step. */
 async function quietly(dev, job) {
@@ -136,8 +146,7 @@ export function makeBackup(dev, step) {
         if (i !== active || dirty || moved) {
           try {
             moved = true;
-            await put(dev, ID.load, i);
-            await settled(dev, i);
+            await dev.loadSlot(i);
           } catch (e) {
             if (e.status !== LinkStatus.VC_ERR_STATE) throw e;
             missed.push(`Preset ${i + 1} is damaged and was left out`);
@@ -152,9 +161,8 @@ export function makeBackup(dev, step) {
     } finally {
       if (moved) {
         step("Putting back what was playing");
-        await put(dev, ID.load, active);
-        await settled(dev, active);
-        if (dirty) await put(dev, ID.params, 0, quietBlock(live));
+        await dev.loadSlot(active);
+        if (dirty) await putBlock(dev, quietBlock(live));
         // A preset can bring a volume or an input of its own. Wiring goes back by itself with the load.
         if (recalled) await listening(dev, live);
       }
@@ -191,6 +199,8 @@ function quietBlock(b, device) {
   const c = b.slice();
   c[AT.flags] = device ? 1 : 0;
   c[AT.mute] = 1;
+  // A DAC mute that is off reads as all zero, without the pin it remembers. A pin that can't exist makes DSPi leave it alone.
+  if (!c[AT.dacOn]) c[AT.dacPin] = 0xfe;
   return c;
 }
 
@@ -259,8 +269,9 @@ export function restoreBackup(dev, o, what, step) {
       b.set(unpack(o.device).subarray(AT.wiring), AT.wiring);
       b[AT.recall] &= ~OWN_WIRING; // or the wiring would become the active preset's
       b[AT.mute] = 1;
+      if (!b[AT.dacOn]) b[AT.dacPin] = before[AT.dacOn] ? 0xff : 0xfe; // 0xff: no pin, which switches it off
       b.set(volume, AT.vol);
-      await put(dev, ID.params, 0, b);
+      await putBlock(dev, b);
       await block(dev);
       for (const [id, address, t] of o.extra) {
         const [, , length, name] = EXTRA.find((e) => e[0] === id && e[1] === address), want = unpack(t), have = await dev.read(id, length, address);
@@ -286,30 +297,27 @@ export function restoreBackup(dev, o, what, step) {
           c.set(b.subarray(16, AT.device), 16);
           c.set(b.subarray(AT.input, AT.mute), AT.input);
           c[AT.recall] = own;
-          await put(dev, ID.params, 0, c);
+          await putBlock(dev, c);
         } else {
           for (let n = 0; n < 100 && (await dev.read(ID.recall, 1))?.[0]; n++) {
             await put(dev, ID.recall, 0, Uint8Array.of(0));
             await wait(40);
           }
-          await put(dev, ID.params, 0, quietBlock(b));
+          await putBlock(dev, quietBlock(b));
         }
-        await put(dev, ID.save, i);
-        if ((await settled(dev, i)) !== 0) throw say(`Preset ${i + 1} could not be written.`);
+        await dev.saveSlot(i);
         await put(dev, ID.presetName, i, new TextEncoder().encode(s.name).slice(0, 31));
       }
       step("Loading the sound");
       if (o.slots[o.active]) {
-        await put(dev, ID.load, o.active);
-        await settled(dev, o.active);
+        await dev.loadSlot(o.active);
       }
       if (o.dirty || !o.slots[o.active]) {
-        await put(dev, ID.params, 0, quietBlock(unpack(o.live)));
+        await putBlock(dev, quietBlock(unpack(o.live)));
       }
     } else if (what.device && dir && f && !(f[0] & 1)) {
       // The live sound went along unchanged; loading it again takes away its "not saved" mark.
-      await put(dev, ID.load, dir[4]);
-      await settled(dev, dir[4]);
+      await dev.loadSlot(dir[4]);
     }
     await listening(dev, device);
     if (what.controls) notes.push(...(await restoreControls(dev, o.controls, step)));

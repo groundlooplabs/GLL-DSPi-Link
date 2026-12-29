@@ -30,6 +30,9 @@ const SIGNAL = { pink: 3, sweep: 4, tone: 0, check: 14 };
 const TEST_MS = 300000;
 /* How long after our last command our own echoes are trusted to be the final word. */
 const SETTLE_MS = 300, RETRY_MS = 12, MAX_TRIES = 40;
+/* DSPi answers nothing while it writes flash: after a preset save, and at any moment when it saves
+   its settings by itself. The hub reports each request that meets this as timed out. */
+const QUIET_TRIES = 15, QUIET_MS = 100;
 /* Runs a job for each item, a few at a time: the bridge takes four requests at once. */
 async function each(items, job) {
   const left = [...items];
@@ -119,11 +122,13 @@ export class LiveDevice {
 
   /* ---------- Reading ---------- */
   async read(id, length, address = 0) {
-    for (let n = 0; n < 5; n++) {
-      const r = await this.client.get(this.handle, id, length, address);
-      if (r.status === LinkStatus.OK) return r.payload;
-      if (!isRetryableStatus(r.status)) return null;
-      await wait(RETRY_MS * 4);
+    let busy = 0, quiet = 0;
+    while (!this.gone) {
+      const { status, payload } = await this.client.get(this.handle, id, length, address);
+      if (status === LinkStatus.OK) return payload;
+      if (isRetryableStatus(status) && ++busy < 5) await wait(RETRY_MS * 4);
+      else if (status === LinkStatus.TIMEOUT && ++quiet < QUIET_TRIES) await wait(QUIET_MS);
+      else return null;
     }
     return null;
   }
@@ -315,7 +320,7 @@ export class LiveDevice {
     });
   }
   async send() {
-    let from = 0, tries = 0;
+    let from = 0, tries = 0, quiet = 0;
     for (;;) {
       if (this.gone || this.client.state !== "ready") return;
       const target = encode(this.state, this.known);
@@ -341,9 +346,11 @@ export class LiveDevice {
         sideEffects(f, target, this.known);
         this.recent.set(f, Date.now());
         from = n + 1;
-        tries = 0;
+        tries = quiet = 0;
       } else if (isRetryableStatus(status) && tries++ < MAX_TRIES) {
         await wait(RETRY_MS);
+      } else if (status === LinkStatus.TIMEOUT && quiet++ < QUIET_TRIES) {
+        await wait(QUIET_MS); // Setting a value twice does no harm, so it is sent again.
       } else {
         // Put this one back and go on with the others.
         const now = encode(this.state, this.known);
@@ -352,7 +359,7 @@ export class LiveDevice {
         this.on.problem(refusal(status));
         this.on.change(false);
         from = n + 1;
-        tries = 0;
+        tries = quiet = 0;
       }
     }
   }
@@ -364,26 +371,53 @@ export class LiveDevice {
   async rename(name) {
     await this.act(ID.name, 0, utf8(name, 31));
   }
-  async act(id, address, bytes) {
-    const status = await this.tell(id, address, bytes);
+  async act(id, address, bytes, once) {
+    const status = await this.tell(id, address, bytes, once);
     if (status !== LinkStatus.OK) throw say(refusal(status));
   }
-  /* Sends one command and returns DSPi's answer. */
-  async tell(id, address, bytes) {
-    let r;
-    for (let n = 0; n < MAX_TRIES; n++) {
-      r = await this.client.set(this.handle, id, bytes, address);
-      if (!isRetryableStatus(r.status)) break;
-      await wait(RETRY_MS * 4);
+  /* Sends one command and returns DSPi's answer. Without an answer it may have run or not, so it
+     is sent again, unless running twice would matter (`once`). */
+  async tell(id, address, bytes, once) {
+    for (let busy = 0, quiet = 0; ; ) {
+      const { status } = await this.client.set(this.handle, id, bytes, address);
+      if (isRetryableStatus(status) && ++busy < MAX_TRIES) await wait(RETRY_MS * 4);
+      else if (status === LinkStatus.TIMEOUT && !once && ++quiet < QUIET_TRIES) await wait(QUIET_MS);
+      else return status;
     }
-    return r.status;
   }
 
   async presetSave(slot, name) {
     await this.sent();
-    await this.act(ID.save, slot);
+    await this.saveSlot(slot);
     if (name && name !== this.state.presets[slot]?.name) await this.act(ID.presetName, slot, utf8(name, 31));
     this.readListsSoon();
+  }
+  /**
+   * Saves the live sound to a slot. DSPi is busy with the save itself, so its answer comes too late
+   * for the hub to wait for. It is never just sent again, because each time writes the flash:
+   * whether it is done shows in the slot.
+   */
+  saveSlot(slot) {
+    return this.once(ID.save, slot, "The DSPi didn't confirm the save. Look at the list of presets before you go on.");
+  }
+  /** Loads a slot, in the same way. */
+  loadSlot(slot) {
+    return this.once(ID.load, slot, "The DSPi didn't confirm that it loaded the preset.");
+  }
+  async once(id, slot, trouble) {
+    for (let n = 0; n < 2; n++) {
+      const status = await this.tell(id, slot, undefined, true);
+      if (status !== LinkStatus.OK && status !== LinkStatus.TIMEOUT) throw Object.assign(say(refusal(status)), { status });
+      for (let k = 0; k < 50; k++) {
+        const dir = await this.read(ID.directory, 5), f = await this.read(ID.saveState, 16);
+        if (dir && f && dir[4] === slot && ((dir[0] | (dir[1] << 8)) >> slot) & 1 && !(f[0] & 1)) {
+          if (id === ID.save && f[2]) throw say("The DSPi couldn't write the preset to its memory. Try again.");
+          return;
+        }
+        await wait(50);
+      }
+    }
+    throw say(trouble);
   }
   async presetName(slot, name) {
     await this.act(ID.presetName, slot, utf8(name, 31));
@@ -392,7 +426,7 @@ export class LiveDevice {
   /** Loads a slot. The device then says its settings changed, which reads them again. */
   async presetLoad(slot) {
     await this.sent();
-    await this.act(ID.load, slot);
+    await this.loadSlot(slot);
   }
 
   /** Switches an input on or off. On, it takes its pin; DSPi saves this by itself. */
@@ -671,7 +705,7 @@ export class LiveDevice {
     return this.edit(steps);
   }
   async runMacro(i) {
-    await this.act(CS.fire, i, new Uint8Array(0));
+    await this.act(CS.fire, i, new Uint8Array(0), true);
   }
   async setAux(c, on) {
     await this.act(CS.auxOn, c.slot, Uint8Array.of(on ? 1 : 0));
