@@ -240,8 +240,8 @@ host.innerHTML='<nav id="nav" aria-label="Pages"></nav><header id="top"></header
 parent.append(host);const end=new AbortController();
 const $=i=>document.getElementById(i),qa=s=>host.querySelectorAll(s);
 /* pg: the page. cur: the channel being tuned. sel: its chosen filter, 'b3' for EQ slot 3 or 'x1' for crossover slot 1.
-   cmp: channels drawn beside it. fx: the open effect. */
-let pg='play',cur=0,sel='',cmp=[],fx='',more=false,undo=[],pend=null,held=false,clip=null;
+   cmp: channels drawn beside it. fx: the open effect. rt: the output whose mix is open on the routing page. */
+let pg='play',cur=0,sel='',cmp=[],fx='',rt=-1,more=false,undo=[],pend=null,held=false,clip=null;
 const S=()=>dev.state,C=i=>S().s.c[i];
 /* The settings a control can use here, and what it can do with them: the page's own list, or once it has been read the device's. */
 let N=N0.filter(n=>!n[4].d),NB=NB0;
@@ -316,6 +316,14 @@ function heads(){
   $('top').innerHTML=`<h1>${SHORT(pg)?`<span class="sh">${SHORT(pg)}</span>`:''}<span>${TITLE(pg)}</span></h1>${off?'':`<div class="quick"><span>${ICON.presets}${esc(presetName())}${dirty()?' <em>changed</em>':''}</span>${rng('Volume','vol',-60,0,.5)}${box('Volume','vol',-60,0,'dB',.5)}${muteBtn('mute',S().mute)}</div>${btn('go','play',(S().mute?ICON.off:ICON.on)+(S().mute?'Muted':say('vol','db')),'class="now" aria-label="Volume, opens Playback"')}`}<span class="conn" title="${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}"><i class="${dev.gone?'':'ok'}"></i>${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}</span>${ib('undo','','undo','Undo',undo.length?'':'disabled',1)}`;
   qa('#top input').forEach(fillin);
 }
+/* Routing: what an output plays, as one choice. The two inputs are the left and right side of the source. */
+const SIDE=['Left','Right'],plays=i=>{const [a,b]=C(i).mix;return a.on?b.on?'both':'0':b.on?'1':'none';};
+const mixText=i=>{const m=C(i).mix,both=m[0].on&&m[1].on;return m.map((x,n)=>!x.on||(x.g===(both?-6:0)&&!x.inv)?'':[both?SIDE[n]:'',x.g===(both?-6:0)?'':sg(x.g)+' dB',x.inv?'polarity flipped':''].filter(Boolean).join(' ')).filter(Boolean).join(', ');};
+function route(i){const c=C(i),on=plays(i),open=rt===i&&on!=='none',note=mixText(i);
+  return `<li style="--c:${color(i)}"><div class="row"><span data-w="${i}" class="plug">${tile(i,on!=='none')}</span><div class="ttl"><b>${esc(c.name)}</b>${note?`<small>${note}</small>`:''}</div>${on==='none'?'':btn('fine',i,ICON.tone,`class="fine" aria-expanded="${open}" aria-label="Level and polarity of ${esc(c.name)}" title="Level and polarity"`)}</div><div class="seg" role="group" aria-label="${esc(c.name)} plays">${[['0','Left'],['1','Right'],['both','Both'],['none','None']].map(([k,t])=>btn('route',i+':'+k,t,`aria-pressed="${on===k}"`)).join('')}</div>${open?`<div class="mixes">${c.mix.map((m,n)=>{const p=`s.c.${i}.mix.${n}`;return m.on?`<div style="--c:var(--s${n})">${fld(`${SIDE[n]} level`,p+'.g',-60,12,'dB',.5)}${sw(`Flip the polarity of ${SIDE[n].toLowerCase()} in ${esc(c.name)}`,p+'.inv','Flip polarity')}</div>`:'';}).join('')}</div>`:''}</li>`;}
+/* The cables, drawn from where the two ends stand on the screen. Dashed: polarity flipped. */
+function wires(){const v=$('wires');if(!v)return;const o=v.getBoundingClientRect(),at=w=>{const r=v.parentNode.querySelector(`[data-w="${w}"]`)?.getBoundingClientRect();return r&&[r.left-o.left,r.right-o.left,r.top+r.height/2-o.top];};let h='';
+  chans().filter(i=>i>1).forEach(i=>C(i).mix.forEach((m,n)=>{const a=at(n),b=at(i);if(!m.on||!a||!b)return;const y=b[2]+(C(i).mix[1-n].on?n*10-5:0),d=(b[0]-a[1])*.5;h+=`<path d="M${a[1]} ${a[2]}C${a[1]+d} ${a[2]} ${b[0]-d} ${y} ${b[0]} ${y}" class="${m.inv?'inv':''}" style="stroke:var(--s${n})"/><circle cx="${b[0]}" cy="${y}" r="3.5" style="fill:var(--s${n})"/>`;}));v.innerHTML=h;}
 const fxIcon=k=>ICON[{sub:'subh',up:'up5'}[k]??k];
 /* The volume dial. Turning moves the volume from where it is, so a touch alone never makes it jump. The range
    input beside it is the same setting for keyboards and screen readers. The inner arc is the loudest output. */
@@ -344,7 +352,9 @@ ${out&&/tweet/i.test(c.name)&&!x.some(([x])=>x.on&&x.high)?`<p class="warn">${IC
 <section class="ed" style="--c:${color(cur)}">${editor()}</section>
 <section class="fl" style="--c:${color(cur)}"><h2>Filters</h2><div class="rows">${b.map((b,j)=>row('b'+b.i,filterIcon(b.t),'EQ '+(b.i+1),TYPES[b.t],say(`${p}.bands.${j}.f`,'hz')+(GAINED.test(b.t)?say(`${p}.bands.${j}.g`,'db'):'<span></span>')+(HASQ.test(b.t)?say(`${p}.bands.${j}.q`,'q'):'<span></span>'),b.on)).join('')}${x.map(([x,n])=>row('x'+n,filterIcon(x.high?'hp':'lp'),'XO '+(n+1),`${x.high?'High-pass':'Low-pass'}, ${FAM[x.fam]}`,say(`${p}.xo.${n}.f`,'hz')+`<span>${x.ord*6} dB/oct</span><span></span>`,x.on)).join('')||(b.length?'':'<p class="dim">Flat. Add a filter, or double-tap the graph.</p>')}</div><div class="row foot">${ib('addb','','add','EQ band',b.length>=BANDS?'disabled':'')}${out?ib('addx','','add','Crossover',x.length>3?'disabled':''):''}</div></section>
 ${cmp.length?`<div class="cmps">${cmp.map(i=>{const d=C(i);return `<section style="--c:${color(i)}"><div class="row">${tile(i)}<h2>${esc(d.name)}</h2></div><ul class="list num">${d.bands.map(b=>`<li class="${b.on?'':'off'}"><b>EQ ${b.i+1}</b><div>${TYPES[b.t]}</div><span>${hz(b.f)}${GAINED.test(b.t)?`, ${sg(b.g)} dB`:''}</span></li>`).join('')}${d.xo.filter(x=>x.fam!=='off').map(x=>`<li class="${x.on?'':'off'}"><b>XO</b><div>${x.high?'High-pass':'Low-pass'}, ${x.ord*6} dB/oct</div><span>${hz(x.f)}</span></li>`).join('')||(d.bands.length?'':'<li class="dim">Flat</li>')}</ul></section>`;}).join('')}</div>`:''}`;},
-routing:()=>`<section class="wide"><div class="row"><p class="dim">What each output plays. The level applies to that input only.</p><span class="row sp">${ib('direct','','routing','Left and right in turn')}${ib('unroute','','del','Clear all')}</span></div><div class="rt">${[2,3,4,5,6,7,8,9].map(i=>{const c=C(i);return `<div class="${c.on?'':'off'}" style="--c:${color(i)}"><div class="nm">${tile(i,c.on)}<div><b>${esc(c.name)}</b><small>${where(i)}${c.on?'':', off'}</small></div></div>${c.mix.map((m,n)=>{const p=`s.c.${i}.mix.${n}`,nm=esc(C(n).name);return `<div class="mx" style="--c:${color(n)}">${btn('tog',p+'.on',nm,`aria-pressed="${m.on}" class="src"`)}${m.on?box(`${nm} level`,p+'.g',-60,12,'dB',.5)+btn('tog',p+'.inv',ICON.flip,`aria-pressed="${m.inv}" class="inv" aria-label="Flip the polarity of ${nm}" title="Flip polarity"`):''}</div>`;}).join('')}</div>`;}).join('')}</div></section>`,
+routing:()=>{const l=chans(),off=[2,3,4,5,6,7,8,9].filter(i=>!C(i).on);return `<section class="wide"><div class="row"><p class="dim">Choose what each output plays.</p><span class="row sp">${ib('direct','','routing','Set all to stereo')}</span></div>
+${l.length>2?`<div class="patch"><svg id="wires" aria-hidden="true"></svg><div class="ends">${[0,1].map(n=>`<div class="end" data-w="${n}" style="--c:var(--s${n})">${sourceIcon(S().source)}<b>${SIDE[n]}</b><small>${esc(C(n).name)}</small></div>`).join('')}</div><ul>${l.filter(i=>i>1).map(route).join('')}</ul></div>`:''}
+${off.length?`<div class="row foot"><p class="dim">${off.map(i=>esc(C(i).name)).join(', ')} ${off.length>1?'are':'is'} off.</p>${btn('go','outputs','Turn on outputs')}</div>`:''}</section>`;},
 levels:()=>chans(true).map(i=>{const c=C(i),p=`s.c.${i}`,k=i-2,l=S().lim[k];return `<section class="lv" style="--c:${color(i)}"><div class="row">${tile(i)}<h2>${esc(title(i))}</h2>${i>1?`<span class="sp">${muteBtn(p+'.mute',c.mute)}</span>`:''}</div>${meter(i)}${fld(i<2?'Input gain':'Gain',p+'.gain',-60,10,'dB',.5)}${i<2?'':`${fld('Delay',p+'.delay',0,85,'ms',.01)}${sw(`Limiter on ${esc(title(i))}`,`lim.${k}.on`,'Limiter')}${l.on?fld('Threshold',`lim.${k}.thr`,-30,0,'dB',.5)+fld('Release',`lim.${k}.rel`,10,1000,'ms',1,1):''}`}</section>`;}).join(''),
 fx:()=>`<section class="fxs${fx?' has':''}"><ul class="list">${Object.entries(FX).map(([k,e])=>`<li class="${fx===k?'now':''}">${btn('fx',k,`<span class="tile${S().s.fx[k].on?' lit':' out'}">${fxIcon(k)}</span><span><b>${e.n}</b><small>${e.d}</small></span>`,`aria-pressed="${fx===k}"`)}${sw(e.n,`s.fx.${k}.on`,'')}</li>`).join('')}</ul></section>${fx?effect(fx):`<section class="fxd none">${ICON.fx}<p class="dim">Choose an effect to adjust it.</p></section>`}`,
 outputs:()=>{const src=S().source,w=dev.wiring;return `<section class="wide"><h2>Outputs</h2><ul class="list outs">${[2,3,4,5,6,7,8,9].map(i=>`<li style="--c:${color(i)}">${tile(i,C(i).on)}<small>${where(i)}</small><input type="text" maxlength="24" aria-label="Name of output ${i-1}" value="${esc(C(i).name)}" data-p="s.c.${i}.name">${sw(`${where(i)} on`,`s.c.${i}.on`,'')}</li>`).join('')}</ul></section>
@@ -438,7 +448,7 @@ const fillin=e=>{const v=e.type==='range'?at(e):+get(e.dataset.p).toFixed(e.data
 /* Puts the state into every field on screen, except the one in use. */
 function sync(skip){
   qa('input[type=range][data-p],#main input[type=number][data-p],#top input[type=number][data-p]').forEach(e=>{if(e===skip||(e===document.activeElement&&e.type==='number'&&skip!==null))return;try{fillin(e);}catch{/* Its band is gone; the next draw removes it. */}});
-  qa('[data-t]').forEach(e=>{try{e.textContent=FM[e.dataset.f](get(e.dataset.t));}catch{/* As above. */}});plot();turn();
+  qa('[data-t]').forEach(e=>{try{e.textContent=FM[e.dataset.f](get(e.dataset.t));}catch{/* As above. */}});plot();turn();wires();
 }
 const live=sync;
 function draw(){
@@ -525,7 +535,10 @@ const DO={
   saveto:i=>ask(`<h2>Save to slot ${+i+1}</h2><label>Name<input type="text" id="pn" name="n" maxlength="31" required value="${esc(S().presets[i]?.name||'')}"></label>`,'Save',d=>job(dev.presetSave(+i,d.get('n').trim()||'Preset '+(+i+1)),'Saved')),
   ren:i=>{const p=S().presets[i];ask(`<h2>Rename preset</h2><label>Name<input type="text" id="pn" name="n" maxlength="31" required value="${esc(p.name)}"></label>`,'Rename',d=>job(dev.presetName(+i,d.get('n').trim()||p.name),'Renamed'));},
   fx:k=>{fx=k;draw();$('main').scrollTop=0;},fxdef:k=>act(()=>{const d=fx0()[k];d.on=S().s.fx[k].on;put('s.fx.'+k,d);},'Default settings are back'),
-  direct:()=>act(()=>{for(let k=2;k<10;k++)put(`s.c.${k}.mix`,mixTo(k&1));},'Odd outputs play left, even outputs right'),unroute:()=>act(()=>{for(let k=2;k<10;k++)put(`s.c.${k}.mix`,C(k).mix.map(m=>({...m,on:false})));},'Nothing is routed'),
+  // Both sides at half level each, so the sum is no louder than one side.
+  route:x=>{const [i,k]=x.split(':');if(plays(+i)===k)return;act(()=>{const old=C(+i).mix,m=k==='none'?old.map(o=>({...o,on:false})):mixTo(+k,k==='both').map((o,n)=>({...o,inv:old[n].inv}));put(`s.c.${i}.mix`,m);});},
+  fine:i=>{rt=rt===+i?-1:+i;draw();},
+  direct:()=>act(()=>{for(let k=2;k<10;k++)put(`s.c.${k}.mix`,mixTo(k&1));},'Odd outputs play left, even outputs right'),
   ext:i=>opts.links[i][1](),
   lay:k=>act(()=>{const s=clone(S().s);LAY[k][1](s.c);s.link=s.link.map((l,i)=>i?true:l);dev.set('s',s);cur=0;cmp=[];},`${LAY[k][0]} layout set. Check it at low volume.`),
   reread:()=>{readErr='';reading=refresh();draw();},addc:()=>ctl(-1),editc:i=>ctl(+i),delc:i=>dropPart(+i),
@@ -688,7 +701,7 @@ on('pointermove',e=>{
 for(const n of ['pointerup','pointercancel'])on(n,e=>{if(drag===e.pointerId){drag=null;commit();draw();}});
 on('wheel',e=>{const i=near(e,14);if(i[0]!=='b'||drag!==null)return;const j=C(cur).bands.findIndex(b=>'b'+b.i===i),b=C(cur).bands[j];if(!HASQ.test(b.t))return;e.preventDefault();if(i!==sel)grab(i);begin();put(`s.c.${cur}.bands.${j}.q`,+Math.max(.1,Math.min(20,b.q*1.08**(e.deltaY<0?1:-1))).toFixed(2));sync();clearTimeout(wt);wt=setTimeout(commit,400);},{passive:false});
 $('dlg').addEventListener('close',()=>draw());
-addEventListener('resize',plot,sig);
+addEventListener('resize',()=>{plot();wires();},sig);document.fonts?.ready.then(()=>{if(!end.signal.aborted)wires();});
 /* Meters */
 const slow=matchMedia('(prefers-reduced-motion:reduce)');let last=0,raf=0;
 const peak=new Map(),LEN=2*Math.PI*81*.75;
