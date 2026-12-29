@@ -161,7 +161,20 @@ export class SimDevice{
   async setAux(c,on){c.on=on;}
   async setAuxLevel(c,v){c.lev=v;}
   async learn(stop){await new Promise(r=>setTimeout(r,1500));return stop.aborted?null:{proto:1,code:1+Math.floor(Math.random()*65535)};}
-  dispose(){}
+  dispose(){clearInterval(this.tt);}
+  /* The analyzer and the test signals, made up. */
+  taken=false;test={on:false};centres=Array.from({length:37},(_,i)=>10**(1+i/10));an=null;
+  async analyze(ch){this.an=ch;}
+  spectrum(t){const i=this.an;if(i==null)return null;const S=this.state,c=S.s.c[i],T=this.test,mine=i>1&&T.on&&(T.type==='check'?T.ch===i:T.outs.includes(i)),lv=i>1?S.vol+c.gain:0,w=k=>1.8*Math.sin(t*(1.1+k%5*.37)+k*2.1)+1.2*Math.sin(t*3.7+k*k);
+    const db=this.centres.map((f,k)=>{if((i>1&&(S.mute||c.mute||!c.on))||f>22000)return -121;
+      const own=shape(c,f,S.s.eq);if(mine){const near=q=>-60*Math.abs(Math.log2(f/q));return lv+own+T.level+(T.type==='pink'?-26+w(k)*.35:Math.max(-90,near(T.freq||900)));}
+      const src=-24-(f>200?5*Math.log2(f/200):f<45?9*Math.log2(45/f):0)+w(k);if(i<2)return src+c.gain+own;
+      let e=0;c.mix.forEach((m,n)=>{if(m.on)e+=10**((m.g+S.s.c[n].gain+shape(S.s.c[n],f,S.s.eq))/10);});return e?src+lv+own+10*Math.log10(e):-121;});
+    return {db,peak:db.map(v=>v+4)};}
+  async testStart(o){clearInterval(this.tt);const T=this.test={...o,on:true,ch:-1,freq:o.type==='tone'?o.freq:0},t0=Date.now(),end=()=>{clearInterval(this.tt);this.test={on:false};this.onTest?.();};
+    if(o.type==='check')T.ch=o.outs[0];
+    this.tt=setInterval(()=>{const s=(Date.now()-t0)/1000;if(o.type==='sweep'){T.freq=20*1000**(s/10);if(s>10)end();}else if(o.type==='check'){const n=Math.floor(s/1.6);if(n>=o.outs.length*3)end();else T.ch=o.outs[n%o.outs.length];}else if(s>300)end();},100);}
+  async testStop(){clearInterval(this.tt);this.test={on:false};}
   /* Level in dBFS per channel for a pink-noise-like programme. */
   levels(t){
     const S=this.state,n=S.source===2?-15:-12,w=n+3*Math.sin(t*1.9)+2.5*Math.sin(t*5.3+1)+(Math.random()-.5)*3;
@@ -169,6 +182,7 @@ export class SimDevice{
     return S.s.c.map((c,i)=>{
       if(i<2)return w+(i?-.6:0);
       if(!c.on||c.mute||S.mute)return -90;
+      const T=this.test;if(T.on&&(T.type==='check'?T.ch===i:T.outs.includes(i)))return T.level-6+S.vol+c.gain+(Math.random()-.5)*2;
       let e=0;for(const f of PINK)for(const [n,m] of c.mix.entries())if(m.on)e+=10**((m.g+c.gain+shape(c,f,S.s.eq)+pre[n].gain+shape(pre[n],f,S.s.eq))/10);
       return w+S.vol+10*Math.log10(e/PINK.length+1e-9)+(i%2?-.6:0);
     });
@@ -224,7 +238,7 @@ export function check(o){
 export {migrate,state0};
 
 /* The pages by group: key, title, short name for the phone's bar. */
-const NAV=[['Listen',[['play','Playback'],['presets','Presets']]],['Tune',[['eq','EQ and crossovers','EQ'],['routing','Routing'],['levels','Levels'],['fx','Effects']]],['Device',[['outputs','Inputs and outputs','In and out'],['controls','Controls'],['system','System']]]];
+const NAV=[['Listen',[['play','Playback'],['presets','Presets']]],['Tune',[['eq','EQ and crossovers','EQ'],['routing','Routing'],['levels','Levels'],['fx','Effects'],['test','Test signals','Test']]],['Device',[['outputs','Inputs and outputs','In and out'],['controls','Controls'],['system','System']]]];
 const BAR=['play','eq','levels','fx'];
 
 /**
@@ -240,8 +254,11 @@ host.innerHTML='<nav id="nav" aria-label="Pages"></nav><header id="top"></header
 parent.append(host);const end=new AbortController();
 const $=i=>document.getElementById(i),qa=s=>host.querySelectorAll(s);
 /* pg: the page. cur: the channel being tuned. sel: its chosen filter, 'b3' for EQ slot 3 or 'x1' for crossover slot 1.
-   cmp: channels drawn beside it. fx: the open effect. rt: the output whose mix is open on the routing page. */
-let pg='play',cur=0,sel='',cmp=[],fx='',rt=-1,more=false,undo=[],pend=null,held=false,clip=null;
+   cmp: channels drawn beside it. fx: the open effect. rt: the output whose mix is open on the routing page. rta: whether the EQ graph shows the analyzer.
+   tst: the test signal to play, which is never a setting of the device. */
+const tst={type:'pink',outs:[],level:-20,freq:1000,many:false};let retest=false;
+try{rta=localStorage.getItem('dspi-analyzer')!=='0';}catch{/* Storage can be off. */}
+let pg='play',cur=0,sel='',cmp=[],fx='',rt=-1,rta=true,more=false,undo=[],pend=null,held=false,clip=null;
 const S=()=>dev.state,C=i=>S().s.c[i];
 /* The settings a control can use here, and what it can do with them: the page's own list, or once it has been read the device's. */
 let N=N0.filter(n=>!n[4].d),NB=NB0;
@@ -255,12 +272,12 @@ const store=()=>opts.onSave?.(S());
 const dirty=()=>dev.dirty;
 /* One undo step per gesture: begin() before the first change, commit() at the end. */
 const begin=()=>{pend??=dev.mark();};
-const commit=()=>{if(pend&&!dev.unchanged(pend)){undo.push([pend,dev.mark()]);if(undo.length>50)undo.shift();}pend=null;store();if(held){held=false;setTimeout(draw);}else heads();};
+const commit=()=>{if(pend&&!dev.unchanged(pend)){undo.push([pend,dev.mark()]);if(undo.length>50)undo.shift();}pend=null;store();if(retest){retest=false;runTest();}if(held){held=false;setTimeout(draw);}else heads();};
 const act=(fn,msg)=>{begin();fn();commit();draw();if(msg)toast(msg);};
 /* For what the device does by itself: preset slots and names. These have no undo here. */
 const job=async(p,msg)=>{try{await p;store();draw();toast(msg);}catch(e){draw();toast(e.message);}};
 let tt;const toast=m=>{$('toast').textContent=m;clearTimeout(tt);tt=setTimeout(()=>$('toast').textContent='',3500);};
-const get=p=>p.startsWith('link.')?S().s.link[p.slice(5)]:p.split('.').reduce((o,k)=>o[k],S());
+const get=p=>p.startsWith('tst.')?tst[p.slice(4)]:p.startsWith('link.')?S().s.link[p.slice(5)]:p.split('.').reduce((o,k)=>o[k],S());
 /* A change to the controls. On the simulated board it can be undone like any other. */
 const change=async(fn,msg)=>{begin();if(dev.live)toast('Saving\u2026');try{await fn();commit();catalog();draw();toast(msg??'');}catch(e){pend=null;draw();toast(e.message);}};
 /* Reads a real device's controls when their page opens. */
@@ -269,6 +286,7 @@ const refresh=()=>dev.loadControls().then(()=>{readErr='';catalog();},e=>{readEr
 /* What stays with each channel of a linked pair. */
 const OWN=/^(name|on|mix)(\.|$)/;
 function put(path,v){
+  if(path.startsWith('tst.')){tst[path.slice(4)]=v;retest=dev.test.on;return;}
   const old=/\.(gain|delay)$/.test(path)?get(path):0;dev.set(path,v);
   if(path==='s.fx.tube.type'&&v>0){const t=TUBES[v-1];['bias','asym','hard','sag'].forEach((k,i)=>dev.set('s.fx.tube.'+k,t[i+1]));}
   if(/^s\.fx\.tube\.(bias|asym|hard|sag)$/.test(path))dev.set('s.fx.tube.type',0);
@@ -313,7 +331,7 @@ const presetName=()=>{const p=S().presets[S().preset];return p?p.name:`Slot ${S(
 const muteBtn=(p,on)=>btn('tog',p,(on?ICON.off:ICON.on)+`<span class="tx">${on?'Muted':'Mute'}</span>`,`class="mute" aria-label="Mute" aria-pressed="${on}"`);
 function heads(){
   const off=pg==='play';
-  $('top').innerHTML=`<h1>${SHORT(pg)?`<span class="sh">${SHORT(pg)}</span>`:''}<span>${TITLE(pg)}</span></h1>${off?'':`<div class="quick"><span>${ICON.presets}${esc(presetName())}${dirty()?' <em>changed</em>':''}</span>${rng('Volume','vol',-60,0,.5)}${box('Volume','vol',-60,0,'dB',.5)}${muteBtn('mute',S().mute)}</div>${btn('go','play',(S().mute?ICON.off:ICON.on)+(S().mute?'Muted':say('vol','db')),'class="now" aria-label="Volume, opens Playback"')}`}<span class="conn" title="${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}"><i class="${dev.gone?'':'ok'}"></i>${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}</span>${ib('undo','','undo','Undo',undo.length?'':'disabled',1)}`;
+  $('top').innerHTML=`<h1>${SHORT(pg)?`<span class="sh">${SHORT(pg)}</span>`:''}<span>${TITLE(pg)}</span></h1>${off?'':`<div class="quick"><span>${ICON.presets}${esc(presetName())}${dirty()?' <em>changed</em>':''}</span>${rng('Volume','vol',-60,0,.5)}${box('Volume','vol',-60,0,'dB',.5)}${muteBtn('mute',S().mute)}</div>${btn('go','play',(S().mute?ICON.off:ICON.on)+(S().mute?'Muted':say('vol','db')),'class="now" aria-label="Volume, opens Playback"')}`}${dev.test.on?btn('teststop','',ICON.stop+'<span class="tx">Stop test</span>','class="stopt" aria-label="Stop the test signal"'):''}<span class="conn" title="${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}"><i class="${dev.gone?'':'ok'}"></i>${dev.live?(dev.gone?'Not connected':'Connected'):'Simulated'}</span>${ib('undo','','undo','Undo',undo.length?'':'disabled',1)}`;
   qa('#top input').forEach(fillin);
 }
 /* Routing: what an output plays, as one choice. The two inputs are the left and right side of the source. */
@@ -324,6 +342,20 @@ function route(i){const c=C(i),on=plays(i),open=rt===i&&on!=='none',note=mixText
 /* The cables, drawn from where the two ends stand on the screen. Dashed: polarity flipped. */
 function wires(){const v=$('wires');if(!v)return;const o=v.getBoundingClientRect(),at=w=>{const r=v.parentNode.querySelector(`[data-w="${w}"]`)?.getBoundingClientRect();return r&&[r.left-o.left,r.right-o.left,r.top+r.height/2-o.top];};let h='';
   chans().filter(i=>i>1).forEach(i=>C(i).mix.forEach((m,n)=>{const a=at(n),b=at(i);if(!m.on||!a||!b)return;const y=b[2]+(C(i).mix[1-n].on?n*10-5:0),d=(b[0]-a[1])*.5;h+=`<path d="M${a[1]} ${a[2]}C${a[1]+d} ${a[2]} ${b[0]-d} ${y} ${b[0]} ${y}" class="${m.inv?'inv':''}" style="stroke:var(--s${n})"/><circle cx="${b[0]}" cy="${y}" r="3.5" style="fill:var(--s${n})"/>`;}));v.innerHTML=h;}
+/* Test signals: name, icon, what it is for. They come from DSPi itself, after the routing. */
+const TESTS={pink:['Pink noise','pink','For EQ and levels'],sweep:['Sweep','sweep','20 Hz to 20 kHz in 10 s'],tone:['Tone','sine','One frequency'],check:['Beep the number','check','To check the wiring']};
+const hears=i=>dev.test.on&&dev.test.type==='pink'&&!!dev.test.outs?.includes(i);
+const fixOuts=()=>{const l=chans().filter(i=>i>1);tst.outs=tst.outs.filter(i=>l.includes(i));if(!tst.outs.length&&l.length)tst.outs=[l[0]];if(!tst.many)tst.outs=tst.outs.slice(0,1);};
+function testText(){const T=dev.test;if(!T.on)return 'Stops by itself after 5 minutes at most.';const o=(T.type==='check'?[T.ch]:T.outs??[]).filter(i=>i>1).map(i=>C(i).name).join(', ');
+  return `${TESTS[T.type]?.[0]??'A test signal from another app'}${o?' on '+o:''}${T.type==='sweep'&&T.freq?`, ${hz(T.freq>=1000?+(T.freq/1000).toFixed(1)*1000:Math.round(T.freq))}`:''}`;}
+/* A tweeter with no high-pass gets the lows of a noise or sweep too, so that is asked first, once. */
+const allowed=new Set();
+function runTest(){fixOuts();const outs=tst.type==='check'?chans().filter(i=>i>1):tst.outs;if(!outs.length)return toast('Turn on an output first');
+  const bare=tst.type==='check'||(tst.type==='tone'&&tst.freq>=2000)?[]:outs.filter(i=>/tweet/i.test(C(i).name)&&!allowed.has(i)&&!C(i).xo.some(x=>x.on&&x.high&&x.fam!=='off'));
+  const go=()=>dev.testStart({type:tst.type,outs,level:tst.level,freq:tst.freq}).then(draw,e=>{toast(e.message);draw();});
+  if(!bare.length)return go();
+  if(dev.test.on)dev.testStop().then(draw,()=>{});
+  ask(`<h2>Play on ${esc(C(bare[0]).name)}?</h2><p>It has no high-pass filter, so the bass in this signal can destroy a tweeter. Add a high-pass on the EQ page first, unless you know the speaker can take it.</p>`,'Play anyway',()=>{bare.forEach(i=>allowed.add(i));go();});}
 const fxIcon=k=>ICON[{sub:'subh',up:'up5'}[k]??k];
 /* The volume dial. Turning moves the volume from where it is, so a touch alone never makes it jump. The range
    input beside it is the same setting for keyboards and screen readers. The inner arc is the loudest output. */
@@ -347,7 +379,7 @@ eq:()=>{const c=C(cur),b=C(cur).bands,out=cur>1,x=c.xo.map((x,n)=>[x,n]).filter(
   const row=(id,ico,tag,name,rest,on)=>`<button data-do="pick" data-i="${id}" aria-pressed="${sel===id}" class="${on?'':'off'}"><b>${ico}${tag}</b><span>${name}${on?'':' <em>bypassed</em>'}</span>${rest}</button>`;
   const item=i=>`<div class="chan" style="--c:${color(i)}">${btn('ch',i,`${tile(i)}<span>${esc(C(i).name)}</span>${meter(i)}`,`aria-pressed="${i===cur}"`)}${i===cur?'':btn('cmp',i,ICON[cmp.includes(i)?'less':'add'],`aria-pressed="${cmp.includes(i)}" aria-label="Compare with ${esc(C(i).name)}" title="Compare"`)}</div>`,l=chans();
   return `<section class="chs" data-sc="chs"><h3>Inputs</h3>${l.filter(i=>i<2).map(item).join('')}<h3>Outputs</h3>${l.filter(i=>i>1).map(item).join('')||`<p class="dim">No output is on. ${btn('go','outputs','Outputs')}</p>`}</section>
-<section class="gr" style="--c:${color(cur)}"><div class="row">${tile(cur)}<div class="ttl"><h2>${esc(title(cur))}</h2><p id="read" class="dim num"></p></div><span class="row sp">${ib('copy',cur,'copy','Copy','',1)}${ib('paste',cur,'paste','Paste',clip?'':'disabled',1)}${ib('flat','','del','Clear',b.length||x.length?'':'disabled',1)}</span></div><svg id="plot" class="plot" role="img" aria-label="Filter response"></svg><div class="row foot">${sw(`Link ${cur&1?C(cur-1).name:C(cur).name} and its partner`,`link.${cur>>1}`,`Link with ${esc(C(cur^1).name)}`)}${sw('EQ on every channel','s.eq','EQ on')}</div></section>
+<section class="gr" style="--c:${color(cur)}"><div class="row">${tile(cur)}<div class="ttl"><h2>${esc(title(cur))}</h2><p id="read" class="dim num"></p></div><span class="row sp">${ib('copy',cur,'copy','Copy','',1)}${ib('paste',cur,'paste','Paste',clip?'':'disabled',1)}${ib('flat','','del','Clear',b.length||x.length?'':'disabled',1)}</span></div><div class="scr"><canvas id="scope" aria-hidden="true"></canvas><svg id="plot" class="plot" role="img" aria-label="Filter response"></svg></div><p id="rmsg" class="dim" role="status"></p><div class="row foot">${sw(`Link ${cur&1?C(cur-1).name:C(cur).name} and its partner`,`link.${cur>>1}`,`Link with ${esc(C(cur^1).name)}`)}${sw('EQ on every channel','s.eq','EQ on')}<label class="sw"><span>Analyzer</span><input type="checkbox" role="switch" aria-label="Analyzer" data-rta ${rta?'checked':''}></label>${out?btn('noise',cur,(hears(cur)?ICON.stop:ICON.pink)+(hears(cur)?'Stop noise':'Play noise'),`class="sp" title="Pink noise through ${esc(c.name)}"`):''}</div></section>
 ${out&&/tweet/i.test(c.name)&&!x.some(([x])=>x.on&&x.high)?`<p class="warn">${ICON.warn}<span><b>This tweeter has no high-pass filter.</b> Bass can destroy it. Add one before you raise the volume.</span></p>`:''}
 <section class="ed" style="--c:${color(cur)}">${editor()}</section>
 <section class="fl" style="--c:${color(cur)}"><h2>Filters</h2><div class="rows">${b.map((b,j)=>row('b'+b.i,filterIcon(b.t),'EQ '+(b.i+1),TYPES[b.t],say(`${p}.bands.${j}.f`,'hz')+(GAINED.test(b.t)?say(`${p}.bands.${j}.g`,'db'):'<span></span>')+(HASQ.test(b.t)?say(`${p}.bands.${j}.q`,'q'):'<span></span>'),b.on)).join('')}${x.map(([x,n])=>row('x'+n,filterIcon(x.high?'hp':'lp'),'XO '+(n+1),`${x.high?'High-pass':'Low-pass'}, ${FAM[x.fam]}`,say(`${p}.xo.${n}.f`,'hz')+`<span>${x.ord*6} dB/oct</span><span></span>`,x.on)).join('')||(b.length?'':'<p class="dim">Flat. Add a filter, or double-tap the graph.</p>')}</div><div class="row foot">${ib('addb','','add','EQ band',b.length>=BANDS?'disabled':'')}${out?ib('addx','','add','Crossover',x.length>3?'disabled':''):''}</div></section>
@@ -357,6 +389,10 @@ ${l.length>2?`<div class="patch"><svg id="wires" aria-hidden="true"></svg><div c
 ${off.length?`<div class="row foot"><p class="dim">${off.map(i=>esc(C(i).name)).join(', ')} ${off.length>1?'are':'is'} off.</p>${btn('go','outputs','Turn on outputs')}</div>`:''}</section>`;},
 levels:()=>chans(true).map(i=>{const c=C(i),p=`s.c.${i}`,k=i-2,l=S().lim[k];return `<section class="lv" style="--c:${color(i)}"><div class="row">${tile(i)}<h2>${esc(title(i))}</h2>${i>1?`<span class="sp">${muteBtn(p+'.mute',c.mute)}</span>`:''}</div>${meter(i)}${fld(i<2?'Input gain':'Gain',p+'.gain',-60,10,'dB',.5)}${i<2?'':`${fld('Delay',p+'.delay',0,85,'ms',.01)}${sw(`Limiter on ${esc(title(i))}`,`lim.${k}.on`,'Limiter')}${l.on?fld('Threshold',`lim.${k}.thr`,-30,0,'dB',.5)+fld('Release',`lim.${k}.rel`,10,1000,'ms',1,1):''}`}</section>`;}).join(''),
 fx:()=>`<section class="fxs${fx?' has':''}"><ul class="list">${Object.entries(FX).map(([k,e])=>`<li class="${fx===k?'now':''}">${btn('fx',k,`<span class="tile${S().s.fx[k].on?' lit':' out'}">${fxIcon(k)}</span><span><b>${e.n}</b><small>${e.d}</small></span>`,`aria-pressed="${fx===k}"`)}${sw(e.n,`s.fx.${k}.on`,'')}</li>`).join('')}</ul></section>${fx?effect(fx):`<section class="fxd none">${ICON.fx}<p class="dim">Choose an effect to adjust it.</p></section>`}`,
+test:()=>{const l=chans().filter(i=>i>1),T=dev.test,all=tst.type==='check';fixOuts();
+  return `<section><h2>Signal</h2><div class="tiles sigs">${Object.entries(TESTS).map(([k,t])=>btn('ttype',k,`${ICON[t[1]]}<span>${t[0]}</span><small>${t[2]}</small>`,`class="pt" aria-pressed="${tst.type===k}"`)).join('')}</div>${tst.type==='tone'?fld('Frequency','tst.freq',20,20000,'Hz',1,1):''}</section>
+<section><div class="row"><h2>Play on</h2>${all||l.length<2?'':`<label class="sw sp"><span>Several at once</span><input type="checkbox" role="switch" aria-label="Several outputs at once" data-many ${tst.many?'checked':''}></label>`}</div>${l.length?`<div class="tiles touts">${l.map(i=>`<button data-do="tout" data-i="${i}" class="pt" style="--c:${color(i)}" aria-pressed="${all||tst.outs.includes(i)}" ${all?'disabled':''}>${speakerIcon(C(i).name)}<span>${esc(C(i).name)}</span><small>${where(i)}</small></button>`).join('')}</div>${all?'<p class="dim foot">Each output in turn beeps its own number: output 1 once, output 2 twice. If a beep comes from the wrong speaker, the wiring is crossed.</p>':''}`:`<p class="dim foot">No output is on.</p>${btn('go','outputs','Turn on outputs')}`}</section>
+<section class="wide tgo"><div>${fld('Signal level','tst.level',-60,0,'dBFS',1)}<p class="dim">The volume, crossovers, EQ and limiters still apply${S().mute?', and the sound is muted now':''}.</p></div><div class="tplay">${T.on?ib('teststop','','stop','Stop','class="go stopb"'):ib('teststart','','run','Play','class="go"'+(l.length?'':' disabled'))}<p id="tnow" class="num" role="status">${esc(testText())}</p>${all||!l.length?'':ib('tsee',tst.outs[0],'eq','See it in the EQ graph')}</div></section>`;},
 outputs:()=>{const src=S().source,w=dev.wiring;return `<section class="wide"><h2>Outputs</h2><ul class="list outs">${[2,3,4,5,6,7,8,9].map(i=>`<li style="--c:${color(i)}">${tile(i,C(i).on)}<small>${where(i)}</small><input type="text" maxlength="24" aria-label="Name of output ${i-1}" value="${esc(C(i).name)}" data-p="s.c.${i}.name">${sw(`${where(i)} on`,`s.c.${i}.on`,'')}</li>`).join('')}</ul></section>
 <section><h2>Sources</h2><ul class="list ins">${S().sources.map(([n,t,off])=>`<li><span class="tile${off?' out':' lit'}">${sourceIcon(n)}</span><div>${esc(t)}<small>${n===src?'Playing now':off?'Off':'Ready'}${w.pins[n]==null?'':`, GPIO ${w.pins[n]}`}</small></div>${SWITCHED.includes(n)?`<label class="sw"><input type="checkbox" role="switch" aria-label="${esc(t)} input" data-src="${n}" ${off?'':'checked'} ${n===src?'disabled title="Choose another source first"':''}></label>`:''}</li>`).join('')}</ul>${w.rate&&S().sources.some(x=>x[0]===2&&!x[2])?`<div class="fld"><span>I2S sample rate</span><div class="seg" role="group" aria-label="I2S sample rate">${[44100,48000,96000].map(r=>btn('i2sr',r,`${r/1000} kHz`,`aria-pressed="${w.rate===r}"`)).join('')}</div></div><p class="dim">DSPi makes the I2S clocks, so whatever feeds this input has to follow them.</p>`:''}</section>
 <section><h2>Input names</h2><ul class="list outs">${[0,1].map(i=>`<li style="--c:${color(i)}">${tile(i)}<small>${where(i)}</small><input type="text" maxlength="24" aria-label="Name of input ${i+1}" value="${esc(C(i).name)}" data-p="s.c.${i}.name"></li>`).join('')}</ul></section>
@@ -459,8 +495,29 @@ function draw(){
   $('nav').innerHTML=`<b class="name">${esc(S().name)}</b>${NAV.map(([g,l])=>`<h3>${g}</h3>${l.map(p=>link(p[0],p[1])).join('')}`).join('')}<p class="dim">${esc(dev.info.audio)}</p>`;
   $('bar').innerHTML=`${more?`<div class="sheet">${NAV.flatMap(g=>g[1]).filter(p=>!BAR.includes(p[0])).map(p=>link(p[0],p[1])).join('')}</div>`:''}<div class="tabs">${BAR.map(k=>link(k,NAV.flatMap(g=>g[1]).find(p=>p[0]===k)[2]??TITLE(k))).join('')}${btn('more','',ICON.more+'<span>More</span>',`aria-expanded="${more}" ${BAR.includes(pg)?'':'aria-current="page"'}`)}</div>`;
   heads();$('main').className='p-'+pg;$('main').innerHTML=PG[pg]();const sc=host.querySelector('[data-sc]');if(sc)sc.scrollLeft=sx;sync(null);
+  watch();
   S().cs.forEach(c=>$('l'+c.slot)?.classList.toggle('lit',lit(c)));
   if(f)host.querySelector(f)?.focus({preventScroll:true});
+}
+
+/* ---------- 8a. The analyzer: what the channel being tuned plays, in third-octave bands behind its curve ---------- */
+let seen='';
+/* Tells the device what to measure, only when that changes. It costs DSPi some work, so nothing is measured while nobody looks. */
+function watch(){const ch=pg==='eq'&&rta&&!document.hidden?cur:null,avg=hears(cur)?1000:100,key=ch===null?'':ch+' '+avg;if(key===seen)return;seen=key;
+  dev.analyze(ch,avg).catch(e=>{if(seen!==key)return;rta=false;seen='';toast(e.message);if(pg==='eq')draw();});}
+let sm=[],hold=[],top=-12,low=0,st0=0,smc=-1;
+function scope(t){const v=$('scope');if(!v)return;const W=v.clientWidth,H=v.clientHeight,q=Math.min(2,devicePixelRatio||1);if(!W)return;if(v.width!==Math.round(W*q)||v.height!==Math.round(H*q)){v.width=Math.round(W*q);v.height=Math.round(H*q);}
+  const g=v.getContext('2d'),dt=Math.min(200,t-st0);st0=t;g.setTransform(q,0,0,q,0,0);g.clearRect(0,0,W,H);
+  const s=rta?dev.spectrum(t/1000):null,msg=rta&&dev.taken?'Another app is using the analyzer. Switch it off and on here to take it back.':'';if($('rmsg').textContent!==msg)$('rmsg').textContent=msg;
+  if(smc!==cur){smc=cur;sm=[];hold=[];}if(!s)return;
+  const up=slow.matches?1:1-Math.exp(-dt/50),dn=slow.matches?1:1-Math.exp(-dt/160);
+  s.db.forEach((d,k)=>{const a=sm[k]??-121;sm[k]=a+(d-a)*(d>a?up:dn);hold[k]=s.peak[k];});
+  // The scale's top follows the music in steps of 12 dB: up at once, down after two quiet seconds.
+  const m=Math.max(...hold.filter((_,k)=>dev.centres[k]>18)),want=Math.max(-48,Math.min(0,Math.ceil((m+4)/12)*12));if(want>=top){top=want;low=t;}else if(t-low>2000){top-=12;low=t;}
+  const SPAN=72,B=H-20,y=d=>B*(top-d)/SPAN,x=xof(W);g.font='11px Saira,sans-serif';g.textAlign='right';
+  dev.centres.forEach((f,k)=>{if(f<18||f>21000)return;const a=x(f*2**(-1/6)),b=Math.min(W,x(f*2**(1/6)))-1.5,h=Math.min(B,B-y(sm[k]));if(h>0){g.fillStyle='rgba(200,222,226,.15)';g.fillRect(a,B-h,b-a,h);}const p=y(hold[k]);if(p<B){g.fillStyle='rgba(214,232,235,.5)';g.fillRect(a,Math.max(0,p),b-a,1.5);}});
+  g.fillStyle='#8b9ea3';for(const d of [top-12,top-36,top-60])g.fillText(minus(d)+(d===top-12?' dBFS':''),W-8,y(d)+4);
+  if(m<top-SPAN)g.fillText('No signal',W-8,14);
 }
 
 /* ---------- 8b. What a control says, shows and does ---------- */
@@ -527,6 +584,11 @@ const DO={
   del:()=>act(()=>{const n=+sel.slice(1);if(sel[0]==='x')put(`s.c.${cur}.xo.${n}`,X());else setBands(clone(C(cur).bands).filter(b=>b.i!==n));},'Removed'),
   flat:()=>act(()=>{put(`s.c.${cur}.bands`,[]);if(cur>1)put(`s.c.${cur}.xo`,xoSet());},'All filters of this channel are removed'),
   copy:i=>{clip=clone(C(i));draw();toast(`Copied the filters of ${clip.name}`);},paste:i=>act(()=>{put(`s.c.${i}.bands`,clone(clip.bands));if(i>1&&clip.xo.length)put(`s.c.${i}.xo`,clone(clip.xo));},`Pasted the filters of ${clip.name}`),
+  teststart:()=>runTest(),teststop:()=>dev.testStop().then(draw,e=>toast(e.message)),
+  ttype:k=>{tst.type=k;if(dev.test.on)runTest();draw();},
+  tout:i=>{i=+i;tst.outs=!tst.many?[i]:tst.outs.includes(i)?tst.outs.filter(j=>j!==i):[...tst.outs,i];if(dev.test.on)runTest();draw();},
+  tsee:i=>{cur=+i;sel='';rta=true;DO.go('eq');},
+  noise:i=>{if(hears(+i))return DO.teststop();Object.assign(tst,{type:'pink',outs:[+i],many:false});runTest();},
   step:d=>act(()=>put('vol',Math.max(-60,Math.min(0,S().vol+ +d)))),
   srcon:async n=>{n=+n;try{await dev.sourceOn(n,true);}catch(e){return toast(e.message);}act(()=>put('source',n),`${S().sources.find(x=>x[0]===n)[1]} is on${dev.wiring.pins[n]==null?'':` (GPIO ${dev.wiring.pins[n]})`}`);},
   i2sr:r=>job(dev.i2sRate(+r),`I2S runs at ${r/1000} kHz`),
@@ -658,6 +720,8 @@ on('keydown',e=>{if(e.key==='Enter'&&e.target.type==='number')e.target.blur();})
 addEventListener('keydown',e=>{if($('dlg').open)return;if(e.key==='Escape'&&more){more=false;draw();}if((e.ctrlKey||e.metaKey)&&e.key==='z'&&!e.shiftKey&&!typing()){e.preventDefault();DO.undo();}},sig);
 on('change',e=>{const t=e.target;if(t.closest('dialog'))return;
   if(t.id==='pgadd'){if(t.value)setPages([...S().pages,{n:+t.value}]);return;}
+  if('rta' in t.dataset){rta=t.checked;seen='';try{localStorage.setItem('dspi-analyzer',rta?'1':'0');}catch{/* As above. */}watch();return;}
+  if('many' in t.dataset){tst.many=t.checked;fixOuts();if(dev.test.on)runTest();draw();return;}
   if(t.dataset.src){const n=+t.dataset.src,on=t.checked;job(dev.sourceOn(n,on),`${S().sources.find(x=>x[0]===n)[1]} is ${on?'on':'off'}`);return;}
   if(t.dataset.lev)return change(()=>dev.setAuxLevel(part(+t.dataset.lev),+t.value));
   if(t.dataset.disp){const v=Math.max(+t.min||0,Math.min(+t.max||99,+t.value||0));return change(()=>dev.saveDisplay(S().pages,{...S().disp,[t.dataset.disp]:v}));}
@@ -705,15 +769,17 @@ addEventListener('resize',()=>{plot();wires();},sig);document.fonts?.ready.then(
 /* Meters */
 const slow=matchMedia('(prefers-reduced-motion:reduce)');let last=0,raf=0;
 const peak=new Map(),LEN=2*Math.PI*81*.75;
-function tick(t){if(t-last>(slow.matches?600:66)){last=t;const l=dev.levels(t/1000),pc=d=>Math.max(0,Math.min(100,(d+60)/.6));
+function tick(t){if(!slow.matches||t-last>600)scope(t);if(t-last>(slow.matches?600:66)){last=t;const l=dev.levels(t/1000),pc=d=>Math.max(0,Math.min(100,(d+60)/.6));
   if(l){qa('#main [data-m]').forEach(m=>{const i=m.dataset.m,d=l[i],p=peak.get(i);m.style.width=pc(d)+'%';m.className=d>-1?'hot':'';
       // The highest level of the last moment stays marked, then falls.
       if(!p||d>=p[0]||t-p[1]>1200)peak.set(i,p&&d<p[0]?[Math.max(d,p[0]-1.5),p[1]]:[d,t]);const u=m.nextElementSibling;if(u)u.style.left=`min(${pc(peak.get(i)[0])}%, 100% - 2px)`;});
     qa('#main [data-d]').forEach(n=>{const d=Math.max(...n.dataset.d.split(',').map(i=>l[i]));n.textContent=d<-60?'\u2013':minus(d.toFixed(1));n.classList.toggle('bad',d>-1);});
     if($('dl')){const d=Math.max(-90,...l.filter((_,i)=>i>1&&C(i).on));$('dl').style.strokeDashoffset=(1-pc(d)/100)*LEN;$('dl').classList.toggle('hot',d>-1);}}
+  if($('tnow')){const T=dev.test,x=testText();if($('tnow').textContent!==x)$('tnow').textContent=x;qa('.touts button').forEach(b=>b.classList.toggle('live',!!T.on&&(T.type==='check'?T.ch===+b.dataset.i:!!T.outs?.includes(+b.dataset.i))));}
   qa('#main [data-l]').forEach(n=>{n.textContent=dev.load[n.dataset.l]+' %';const m=n.nextElementSibling?.firstChild;if(m)m.style.width=dev.load[n.dataset.l]+'%';});}raf=requestAnimationFrame(tick);}
 const typing=()=>/^(number|text|textarea)$/.test(document.activeElement?.type)&&host.contains(document.activeElement);
 if(opts.view){const d=opts.view;if(PG[d.pg])pg=d.pg;if(d.cur>=0&&d.cur<10)cur=d.cur;if(FX[d.fx])fx=d.fx;if(typeof d.sel==='string')sel=d.sel;if(Array.isArray(d.cmp))cmp=d.cmp.filter(i=>i>=0&&i<10);}
+dev.onTest=()=>draw();document.addEventListener('visibilitychange',watch,sig);
 draw();raf=requestAnimationFrame(tick);
 return {
   view:()=>({pg,cur,sel,cmp,fx}),toast,

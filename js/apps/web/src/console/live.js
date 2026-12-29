@@ -14,15 +14,19 @@ import { PART_NO, decodeCaps, decodeDisplay, decodeMacro, decodeNoun, decodePage
 import { CATALOG, rec0 } from "./page.js";
 import { FIELDS, WIRE_BYTES, WIRE_VERSION, copy, decode, encode, patch, payload, same, sideEffects, utf8 } from "./wire.js";
 
-const ID = { platform: 0x0120, name: 0x0124, params: 0x0240, save: 0x0210, load: 0x0211, presetName: 0x0213, directory: 0x0215, saveState: 0x0221, sources: 0x0313, sourceName: 0x0312, spdifPin: 0x0322, spdifOn: 0x0327, i2sPin: 0x0330, i2sRate: 0x0332, i2sOn: 0x0334, levels: 0x0910 };
+const ID = { platform: 0x0120, name: 0x0124, params: 0x0240, save: 0x0210, load: 0x0211, presetName: 0x0213, directory: 0x0215, saveState: 0x0221, sources: 0x0313, sourceName: 0x0312, spdifPin: 0x0322, spdifOn: 0x0327, i2sPin: 0x0330, i2sRate: 0x0332, i2sOn: 0x0334, rtaConfig: 0x0920, rtaCentres: 0x0922, rtaBands: 0x0923, rtaStop: 0x0929, genConfig: 0x0940, genStatus: 0x0941, genStart: 0x0948, genStop: 0x0949, levels: 0x0910 };
 /* Control surfaces. */
 const CS = { caps: 0x0a10, noun: 0x0a11, status: 0x0a12, name: 0x0a21, pins: 0x0a22, part: 0x0a23, learned: 0x0a31, learn: 0x0a32, unlearn: 0x0a33, remote: 0x0a34, macroHead: 0x0a51, macro: 0x0a53, macroStep: 0x0a54, fire: 0x0a58, trigger: 0x0a5a, auxOn: 0x0a60, auxLevel: 0x0a61, auxAll: 0x0a62, display: 0x0a70, page: 0x0a74 };
 const PENDING = 0x16, SLOTS = 16, PAGES = 16, MACROS = 8;
-const EVT = { presetLoaded: 0x04, sourceName: 0x0f, deviceName: 0x10, sources: 0x16, saveState: 0x18, learned: 0x0a, aux: 0x0c, pins: 0x11 };
+const EVT = { presetLoaded: 0x04, sourceName: 0x0f, deviceName: 0x10, sources: 0x16, saveState: 0x18, learned: 0x0a, test: 0x07, rta: 0x0d, aux: 0x0c, pins: 0x11 };
 const SOURCE_NAMES = ["USB", "S/PDIF", "I2S", "ADAT", "S/PDIF 2", "S/PDIF 3", "S/PDIF 4", "Bluetooth", "AirPlay", "VBAN"];
 /* The switch of each input that has one, and the command for its pin. */
 const SWITCH = { 1: [ID.spdifOn, ID.spdifPin], 2: [ID.i2sOn, ID.i2sPin] };
-const PRESETS = 10, METER_SLOT = 0, METER_HZ = 15;
+const PRESETS = 10, METER_SLOT = 0, METER_HZ = 15, RTA_SLOT = 1, RTA_HZ = 12, TEST_SLOT = 2, TEST_HZ = 5;
+const OUTS_AT = 2; // The page counts channels from the two inputs on, DSPi outputs from 0.
+/* The page's test signals and DSPi's numbers for them. */
+const SIGNAL = { pink: 3, sweep: 4, tone: 0, check: 14 };
+const TEST_MS = 300000;
 /* How long after our last command our own echoes are trusted to be the final word. */
 const SETTLE_MS = 300, RETRY_MS = 12, MAX_TRIES = 40;
 /* Runs a job for each item, a few at a time: the bridge takes four requests at once. */
@@ -52,6 +56,9 @@ export class LiveDevice {
   dirty = false;
   load = [0, 0];
   wiring = { pins: {}, rate: 0 };
+  test = { on: false };
+  taken = false;
+  centres = [];
 
   /**
    * @param client A ready LinkClient.
@@ -71,6 +78,8 @@ export class LiveDevice {
     this.info = { link: `DSPi Link, ${client.hub?.hub.name ?? "hub"}`, audio: device.fw ?? "", serial: device.serial };
     this.stops = [
       client.on("poll", (f) => f.handle === this.handle && f.slot === METER_SLOT && this.onMeters(f.payload)),
+      client.on("poll", (f) => f.handle === this.handle && f.slot === RTA_SLOT && this.onBands(f.payload)),
+      client.on("poll", (f) => f.handle === this.handle && f.slot === TEST_SLOT && this.onTestStatus(f.payload)),
       client.on("notify", (f) => f.handle === this.handle && this.onNotify(f)),
       client.on("resync", (f) => f.handle === this.handle && this.reload()),
     ];
@@ -91,6 +100,7 @@ export class LiveDevice {
     this.state = { v: 5, name: this.device.name, presets: Array(PRESETS).fill(null), preset: 0, cs: [], macros: [], ir: [], pages: [], disp: null, sources: [] };
     this.take(block);
     await this.readLists();
+    await this.readTest();
     const { bRequest, wIndex } = commandAddress(ID.levels);
     try {
       await this.client.subscribePolls(this.handle, [{ slot: METER_SLOT, req: bRequest, val: 0, idx: wIndex, len: statusFrameLength(16), hz: METER_HZ }]);
@@ -103,7 +113,7 @@ export class LiveDevice {
     this.gone = true;
     clearTimeout(this.settle);
     for (const stop of this.stops) stop();
-    if (this.client.state === "ready") this.client.unsubscribePolls(this.handle, [METER_SLOT]).catch(() => {});
+    if (this.client.state === "ready") this.client.unsubscribePolls(this.handle, [METER_SLOT, RTA_SLOT, TEST_SLOT]).catch(() => {});
   }
 
   /* ---------- Reading ---------- */
@@ -169,6 +179,8 @@ export class LiveDevice {
           this.echoes = [];
           this.take(block);
           await this.readLists();
+          await this.readTest();
+          if (this.want) this.analyze(...this.want).catch(() => {});
           if (!this.gone) this.on.change(true);
         }
       } catch (e) {
@@ -230,6 +242,11 @@ export class LiveDevice {
         this.dirty = now;
         this.on.change(false);
       }
+    } else if (p.event === EVT.rta && p.body.length >= 12) {
+      this.onRtaConfig(p.body);
+    } else if (p.event === EVT.test) {
+      // Reason 4: it restarts with other settings, which is not a stop.
+      if (!(p.body[0] === 0 && p.body[1] === 4)) this.readTest().then(() => this.onTest?.(), () => {});
     } else if (p.event === EVT.learned) {
       this.heard?.(p.body);
     } else if (p.event === EVT.aux && p.body.length >= 4) {
@@ -392,6 +409,137 @@ export class LiveDevice {
     new DataView(b.buffer).setUint32(0, hz, true);
     await this.act(ID.i2sRate, 0, b);
     this.wiring.rate = hz;
+  }
+
+  /* ---------- Analyzer ----------
+     DSPi has one, shared by every app. The last to choose drives; an app whose channel is
+     no longer measured says so and leaves it alone (firmware, spectrum_analyser_spec.md 7). */
+  /**
+   * Measures one of the page's channels, or nothing for null.
+   *
+   * @param ch The page's channel.
+   * @param avg Extra averaging in ms.
+   */
+  analyze(ch, avg) {
+    this.want = ch === null ? null : [ch, avg];
+    this.bands = null;
+    this.taken = false;
+    const mine = this.want;
+    this.tuning = (this.tuning ?? Promise.resolve()).catch(() => {}).then(async () => {
+      if (this.gone || mine !== this.want) return;
+      if (!mine) {
+        if (!this.watching) return;
+        this.watching = false;
+        await this.client.unsubscribePolls(this.handle, [RTA_SLOT]);
+        await this.tell(ID.rtaStop, 0, new Uint8Array(0));
+        return;
+      }
+      if (!this.centres.length) {
+        const all = [];
+        for (const [i, n] of [[0, 64], [1, 10]]) {
+          const b = await this.read(ID.rtaCentres, n, i);
+          if (!b) throw say("This DSPi's firmware has no analyzer.");
+          for (let k = 0; k + 1 < b.length; k += 2) all.push(b[k] | (b[k + 1] << 8));
+        }
+        this.centres = all;
+      }
+      const out = ch >= OUTS_AT, bit = out ? ch - OUTS_AT : ch, now = await this.read(ID.rtaConfig, 12);
+      const others = this.theirs && now && now[1] === (out ? 1 : 0) ? now[2] | (now[3] << 8) : 0, mask = others | (1 << bit);
+      const c = Uint8Array.of(3, out ? 1 : 0, mask & 255, mask >> 8, 10, 0, avg & 255, avg >> 8, 20, 0, 0, 0);
+      this.theirs = others !== 0;
+      this.asked = c;
+      await this.act(ID.rtaConfig, 0, c);
+      const { bRequest, wIndex } = commandAddress(ID.rtaBands);
+      await this.client.subscribePolls(this.handle, [{ slot: RTA_SLOT, req: bRequest, val: bit, idx: wIndex, len: 82, hz: RTA_HZ }]);
+      this.watching = true;
+      this.since = Date.now();
+    });
+    return this.tuning;
+  }
+  onRtaConfig(b) {
+    const a = this.asked;
+    if (!a || !this.want || a.every((v, i) => i > 3 || v === b[i])) return;
+    this.theirs = true;
+    // Still ours if it measures the same side and our channel among others.
+    const ours = this.want[0] >= OUTS_AT ? 1 << (this.want[0] - OUTS_AT) : 1 << this.want[0];
+    if (b[1] === a[1] && (b[2] | (b[3] << 8)) & ours) return;
+    this.taken = true;
+    this.bands = null;
+    this.watching = false;
+    this.client.unsubscribePolls(this.handle, [RTA_SLOT]).catch(() => {});
+  }
+  onBands(b) {
+    if (!this.want || this.taken || b.length < 82 || b[1] !== (this.want[0] >= OUTS_AT ? this.want[0] - OUTS_AT : this.want[0])) return;
+    const age = b[4] | (b[5] << 8), n = b[3];
+    // A frame from before the last change belongs to another channel or side.
+    if (age > Date.now() - this.since) return;
+    const level = (at) => this.centres.map((_, k) => (k < n ? (b[at + k] - 243) / 2 : -121.5));
+    this.bands = { db: level(8), peak: level(45), at: Date.now() };
+  }
+  /** The latest measurement in dBFS per band, or null without a fresh one. */
+  spectrum() {
+    return this.bands && Date.now() - this.bands.at < 1000 ? this.bands : null;
+  }
+
+  /* ---------- Test signals ---------- */
+  /** Reads what is playing, also when another app started it, and follows it while it plays. */
+  async readTest(known) {
+    const st = await this.read(ID.genStatus, 16);
+    if (!st) return;
+    if (st[1] && !known) {
+      const c = await this.read(ID.genConfig, 36);
+      if (c) this.playing = { outs: Array.from({ length: 8 }, (_, i) => i).filter((i) => ((c[2] | (c[3] << 8)) >> i) & 1).map((i) => i + OUTS_AT) };
+    }
+    this.onTestStatus(st);
+    if (this.test.on && !this.following) {
+      this.following = true;
+      const { bRequest, wIndex } = commandAddress(ID.genStatus);
+      this.client.subscribePolls(this.handle, [{ slot: TEST_SLOT, req: bRequest, val: 0, idx: wIndex, len: 16, hz: TEST_HZ }]).catch(() => {});
+    }
+  }
+  onTestStatus(b) {
+    const was = this.test.on, on = b[1] !== 0 || (was && b[10] === 4);
+    if (!on) {
+      this.test = { on: false };
+      if (this.following) {
+        this.following = false;
+        this.client.unsubscribePolls(this.handle, [TEST_SLOT]).catch(() => {});
+      }
+    } else {
+      const v = new DataView(b.buffer, b.byteOffset), type = Object.keys(SIGNAL).find((k) => SIGNAL[k] === b[2]) ?? "other";
+      this.test = { on, type, outs: this.playing?.outs ?? [], ch: b[3] === 0xff ? -1 : b[3] + OUTS_AT, freq: v.getFloat32(12, true) };
+    }
+    if (was !== on) this.onTest?.();
+  }
+  /**
+   * Plays a signal that DSPi makes itself, in place of the music on those outputs.
+   *
+   * @param o type: a key of SIGNAL, outs: page channels, level: peak in dBFS, freq: of a tone, in Hz.
+   */
+  async testStart(o) {
+    const b = new Uint8Array(36), v = new DataView(b.buffer), sweep = o.type === "sweep", beeps = o.type === "check";
+    b[0] = 1;
+    b[1] = SIGNAL[o.type];
+    v.setUint16(2, o.outs.reduce((m, i) => m | (1 << (i - OUTS_AT)), 0), true);
+    v.setFloat32(8, o.level, true);
+    // Everything ends by itself, in case this page is gone before someone stops it.
+    v.setUint32(12, sweep ? 10000 : beeps ? 0 : TEST_MS, true);
+    v.setUint16(16, sweep ? 1 : beeps ? 3 : 0, true);
+    if (sweep || o.type === "tone") v.setFloat32(20, sweep ? 20 : o.freq, true);
+    if (sweep) v.setFloat32(24, 20000, true);
+    await this.act(ID.genConfig, 0, b);
+    // If something plays already, this makes it fade over to the new settings.
+    await this.act(ID.genStart, 0, new Uint8Array(0));
+    this.playing = { outs: o.outs };
+    await this.readTest(true);
+  }
+  async testStop() {
+    await this.act(ID.genStop, 0, new Uint8Array(0));
+    for (let n = 0; n < 10; n++) {
+      await this.readTest();
+      if (!this.test.on) return;
+      await wait(RETRY_MS * 2);
+    }
   }
 
   /* ---------- Control surfaces ---------- */
